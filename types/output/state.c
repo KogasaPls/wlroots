@@ -116,6 +116,7 @@ void wlr_output_state_set_signal_timeline(struct wlr_output_state *state,
 void wlr_output_state_set_color_transform(struct wlr_output_state *state,
 		struct wlr_color_transform *tr) {
 	state->committed |= WLR_OUTPUT_STATE_COLOR_TRANSFORM;
+	state->scene_gamma_lut = false;
 	wlr_color_transform_unref(state->color_transform);
 	if (tr) {
 		state->color_transform = wlr_color_transform_ref(tr);
@@ -188,6 +189,7 @@ bool wlr_output_state_copy(struct wlr_output_state *dst,
 
 	if (src->committed & WLR_OUTPUT_STATE_COLOR_TRANSFORM) {
 		wlr_output_state_set_color_transform(&copy, src->color_transform);
+		copy.scene_gamma_lut = src->scene_gamma_lut;
 	}
 	if (src->committed & WLR_OUTPUT_STATE_IMAGE_DESCRIPTION) {
 		if (!wlr_output_state_set_image_description(&copy, src->image_description)) {
