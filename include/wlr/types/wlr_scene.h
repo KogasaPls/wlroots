@@ -622,6 +622,14 @@ struct wlr_scene_output_state_options {
 bool wlr_scene_output_needs_frame(struct wlr_scene_output *scene_output);
 
 /**
+ * Returns true if the scene contents on this output or its gamma LUT changed
+ * since the last commit. Unlike wlr_scene_output_needs_frame(), this ignores
+ * frames requested only through wlr_output.needs_frame, such as a hardware
+ * cursor update, so a compositor can pace those frames separately.
+ */
+bool wlr_scene_output_content_changed(struct wlr_scene_output *scene_output);
+
+/**
  * Render and commit an output.
  */
 bool wlr_scene_output_commit(struct wlr_scene_output *scene_output,
