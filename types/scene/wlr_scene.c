@@ -1648,6 +1648,12 @@ void wlr_scene_set_linux_dmabuf_v1(struct wlr_scene *scene,
 	wl_signal_add(&linux_dmabuf_v1->events.destroy, &scene->linux_dmabuf_v1_destroy);
 }
 
+static bool scene_output_uses_shader_gamma(struct wlr_scene_output *scene_output) {
+	struct wlr_output *output = scene_output->output;
+	return output->renderer != NULL && output->renderer->features.output_color_transform &&
+		wlr_output_get_gamma_size(output) == 0;
+}
+
 static void scene_handle_gamma_control_manager_v1_set_gamma(struct wl_listener *listener,
 		void *data) {
 	const struct wlr_gamma_control_manager_v1_set_gamma_event *event = data;
@@ -1663,6 +1669,9 @@ static void scene_handle_gamma_control_manager_v1_set_gamma(struct wl_listener *
 	output->gamma_lut = event->control;
 	wlr_color_transform_unref(output->gamma_lut_color_transform);
 	output->gamma_lut_color_transform = wlr_gamma_control_v1_get_color_transform(event->control);
+	if (scene_output_uses_shader_gamma(output)) {
+		scene_output_damage_whole(output);
+	}
 	wlr_output_schedule_frame(output->output);
 }
 
@@ -1747,6 +1756,76 @@ static void scene_output_update_geometry(struct wlr_scene_output *scene_output,
 			&scene_output->scene->outputs, NULL, force_update ? scene_output : NULL);
 }
 
+// A compositor may build several output states and choose one to commit later.
+// Store the shader LUT with the pixels it produced until the buffer is reused.
+struct rendered_gamma_lut {
+	struct wlr_addon addon;
+	struct wlr_color_transform *transform;
+};
+
+static void rendered_gamma_lut_destroy(struct wlr_addon *addon) {
+	struct rendered_gamma_lut *gamma = wl_container_of(addon, gamma, addon);
+	wlr_color_transform_unref(gamma->transform);
+	wlr_addon_finish(&gamma->addon);
+	free(gamma);
+}
+
+static const struct wlr_addon_interface rendered_gamma_lut_impl = {
+	.name = "rendered_gamma_lut",
+	.destroy = rendered_gamma_lut_destroy,
+};
+
+static struct rendered_gamma_lut *rendered_gamma_lut_get(struct wlr_buffer *buffer) {
+	struct wlr_addon *addon = wlr_addon_find(&buffer->addons, NULL, &rendered_gamma_lut_impl);
+	struct rendered_gamma_lut *gamma = NULL;
+	return addon ? wl_container_of(addon, gamma, addon) : NULL;
+}
+
+static bool rendered_gamma_lut_set(struct wlr_buffer *buffer,
+		struct wlr_color_transform *transform) {
+	struct rendered_gamma_lut *gamma = rendered_gamma_lut_get(buffer);
+	if (transform == NULL) {
+		if (gamma != NULL) {
+			rendered_gamma_lut_destroy(&gamma->addon);
+		}
+		return true;
+	}
+	if (gamma == NULL) {
+		gamma = calloc(1, sizeof(*gamma));
+		if (gamma == NULL) {
+			return false;
+		}
+		wlr_addon_init(&gamma->addon, &buffer->addons, NULL, &rendered_gamma_lut_impl);
+	} else if (gamma->transform == transform) {
+		return true;
+	}
+	wlr_color_transform_unref(gamma->transform);
+	gamma->transform = wlr_color_transform_ref(transform);
+	return true;
+}
+
+static void scene_output_update_committed_gamma(struct wlr_scene_output *scene_output,
+		const struct wlr_output_state *state) {
+	if (scene_output->scene->gamma_control_manager_v1 == NULL) {
+		return;
+	}
+	if (!scene_output_uses_shader_gamma(scene_output)) {
+		if (scene_output->output->color_transform == scene_output->gamma_lut_color_transform) {
+			scene_output->gamma_lut_changed = false;
+		}
+		return;
+	}
+	if (!(state->committed & WLR_OUTPUT_STATE_BUFFER)) {
+		return;
+	}
+	struct rendered_gamma_lut *gamma = rendered_gamma_lut_get(state->buffer);
+	struct wlr_color_transform *applied = gamma ? gamma->transform : NULL;
+	scene_output->gamma_lut_changed = applied != scene_output->gamma_lut_color_transform;
+	if (scene_output->gamma_lut_changed) {
+		scene_output_damage_whole(scene_output);
+	}
+}
+
 static void scene_output_handle_commit(struct wl_listener *listener, void *data) {
 	struct wlr_scene_output *scene_output = wl_container_of(listener,
 		scene_output, output_commit);
@@ -1765,6 +1844,8 @@ static void scene_output_handle_commit(struct wl_listener *listener, void *data)
 			pixman_region32_init(&scene_output->pending_commit_damage);
 		}
 	}
+
+	scene_output_update_committed_gamma(scene_output, state);
 
 	bool force_update = state->committed & (
 		WLR_OUTPUT_STATE_TRANSFORM |
@@ -2235,10 +2316,14 @@ static enum scene_direct_scanout_result scene_entry_try_direct_scanout(
 	return SCANOUT_SUCCESS;
 }
 
+bool wlr_scene_output_content_changed(struct wlr_scene_output *scene_output) {
+	return !pixman_region32_empty(&scene_output->pending_commit_damage) ||
+		scene_output->gamma_lut_changed;
+}
+
 bool wlr_scene_output_needs_frame(struct wlr_scene_output *scene_output) {
 	return scene_output->output->needs_frame ||
-		!pixman_region32_empty(&scene_output->pending_commit_damage) ||
-		scene_output->gamma_lut_changed;
+		wlr_scene_output_content_changed(scene_output);
 }
 
 bool wlr_scene_output_commit(struct wlr_scene_output *scene_output,
@@ -2276,31 +2361,24 @@ static void scene_output_state_attempt_gamma(struct wlr_scene_output *scene_outp
 	}
 
 	wlr_output_state_set_color_transform(&gamma_pending, scene_output->gamma_lut_color_transform);
-	scene_output->gamma_lut_changed = false;
 
 	if (!wlr_output_test_state(scene_output->output, &gamma_pending)) {
 		wlr_gamma_control_v1_send_failed_and_destroy(scene_output->gamma_lut);
-
-		scene_output->gamma_lut = NULL;
-		wlr_color_transform_unref(scene_output->gamma_lut_color_transform);
-		scene_output->gamma_lut_color_transform = NULL;
 		wlr_output_state_finish(&gamma_pending);
 		return;
 	}
 
-	if (!wlr_output_state_copy(state, &gamma_pending)) {
-		scene_output->gamma_lut_changed = true;
-	}
+	// Only the transform differs. The commit listener acknowledges its application.
+	wlr_output_state_set_color_transform(state, gamma_pending.color_transform);
 	wlr_output_state_finish(&gamma_pending);
 }
 
 static bool scene_output_combine_color_transforms(
 		struct wlr_scene_output *scene_output, struct wlr_color_transform *supplied,
-		const struct wlr_output_image_description *img_desc, bool render_gamma_lut) {
+		const struct wlr_output_image_description *img_desc, struct wlr_color_transform *gamma_lut) {
 	bool result = false;
 	struct wlr_color_transform *color_matrix = NULL;
 	struct wlr_color_transform *inv_eotf = NULL;
-	struct wlr_color_transform *user_gamma = NULL;
 
 	if (img_desc != NULL) {
 		assert(supplied == NULL);
@@ -2335,16 +2413,11 @@ static bool scene_output_combine_color_transforms(
 		}
 	}
 
-	struct wlr_color_transform *gamma_lut = scene_output->gamma_lut_color_transform;
-	if (gamma_lut != NULL && render_gamma_lut) {
-		user_gamma = wlr_color_transform_ref(gamma_lut);
-	}
-
 	struct wlr_color_transform *combined;
 	struct wlr_color_transform *transforms[] = {
 		color_matrix,
 		inv_eotf,
-		user_gamma,
+		gamma_lut,
 	};
 	const size_t transforms_len = sizeof(transforms) / sizeof(transforms[0]);
 	if (!color_transform_compose(&combined, transforms, transforms_len)) {
@@ -2363,7 +2436,6 @@ static bool scene_output_combine_color_transforms(
 cleanup_transforms:
 	wlr_color_transform_unref(color_matrix);
 	wlr_color_transform_unref(inv_eotf);
-	wlr_color_transform_unref(user_gamma);
 	return result;
 }
 
@@ -2390,15 +2462,7 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 	enum wlr_scene_debug_damage_option debug_damage =
 		scene_output->scene->debug_damage_option;
 
-	bool render_gamma_lut = false;
-	if (wlr_output_get_gamma_size(output) == 0 && output->renderer->features.output_color_transform) {
-		if (scene_output->gamma_lut_color_transform != scene_output->prev_gamma_lut_color_transform) {
-			scene_output_damage_whole(scene_output);
-		}
-		if (scene_output->gamma_lut_color_transform != NULL) {
-			render_gamma_lut = true;
-		}
-	}
+	bool shader_gamma = scene_output_uses_shader_gamma(scene_output);
 
 	struct render_data render_data = {
 		.transform = output->transform,
@@ -2500,8 +2564,8 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 	// - There are no color transforms that need to be applied
 	// - Damage highlight debugging is not enabled
 	enum scene_direct_scanout_result scanout_result = SCANOUT_INELIGIBLE;
-	if (options->color_transform == NULL && !render_gamma_lut && list_len == 1
-			&& debug_damage != WLR_SCENE_DEBUG_DAMAGE_HIGHLIGHT) {
+	if (options->color_transform == NULL && (!shader_gamma || scene_output->gamma_lut_color_transform == NULL)
+			&& list_len == 1 && debug_damage != WLR_SCENE_DEBUG_DAMAGE_HIGHLIGHT) {
 		scanout_result = scene_entry_try_direct_scanout(&list_data[0], state, &render_data);
 	}
 
@@ -2524,7 +2588,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 	}
 
 	if (scanout) {
-		scene_output_state_attempt_gamma(scene_output, state);
+		if (!shader_gamma) {
+			scene_output_state_attempt_gamma(scene_output, state);
+		}
 
 		if (timer) {
 			struct timespec end_time, duration;
@@ -2560,8 +2626,9 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 		timer->pre_render_duration = timespec_to_nsec(&duration);
 	}
 
-	if ((render_gamma_lut
-			&& scene_output->gamma_lut_color_transform != scene_output->prev_gamma_lut_color_transform)
+	struct wlr_color_transform *render_gamma_lut =
+		shader_gamma ? scene_output->gamma_lut_color_transform : NULL;
+	if (render_gamma_lut != scene_output->prev_gamma_lut_color_transform
 			|| scene_output->prev_supplied_color_transform != options->color_transform
 			|| (state->committed & WLR_OUTPUT_STATE_IMAGE_DESCRIPTION)) {
 		const struct wlr_output_image_description *output_description =
@@ -2676,11 +2743,11 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 	wlr_output_add_software_cursors_to_render_pass(output, render_pass, &render_data.damage);
 	pixman_region32_fini(&render_data.damage);
 
-	if (!wlr_render_pass_submit(render_pass)) {
+	if (!wlr_render_pass_submit(render_pass) ||
+			!rendered_gamma_lut_set(buffer, scene_output->prev_gamma_lut_color_transform)) {
 		wlr_buffer_unlock(buffer);
 
-		// if we failed to render the buffer, it will have undefined contents
-		// Trash the damage ring
+		// Repaint the whole buffer when retrying this render.
 		wlr_damage_ring_add_whole(&scene_output->damage_ring);
 		return false;
 	}
@@ -2696,7 +2763,7 @@ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
 			scene_output->out_point);
 	}
 
-	if (!render_gamma_lut) {
+	if (!shader_gamma) {
 		scene_output_state_attempt_gamma(scene_output, state);
 	}
 
