@@ -117,6 +117,10 @@ struct wlr_output_state {
 	// Set to true to allow output reconfiguration to occur which may result
 	// in temporary output disruptions and content misrepresentations.
 	bool allow_reconfiguration;
+	struct {
+		// The scene supplied this hardware LUT, including a reset to NULL.
+		bool scene_gamma_lut;
+	} WLR_PRIVATE;
 	pixman_region32_t damage; // output-buffer-local coordinates
 	bool enabled;
 	float scale;

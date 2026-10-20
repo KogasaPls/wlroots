@@ -44,6 +44,11 @@ test(
 
 if features.get('vulkan-renderer')
 	test(
+		'scene_gamma',
+		executable('test-scene-gamma', 'test_scene_gamma.c', dependencies: wlroots),
+		env: {'WLR_RENDERER': 'vulkan'},
+	)
+	test(
 		'vulkan_stage_buffer',
 		executable(
 			'test-vulkan-stage-buffer',
