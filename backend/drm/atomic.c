@@ -599,12 +599,20 @@ static bool set_primary_plane_props(drmModeAtomicReq *req,
 }
 
 static bool set_cursor_plane_props(drmModeAtomicReq *req,
-		struct wlr_drm_connector_state *state) {
+		struct wlr_drm_connector_state *state, bool modeset) {
 	struct wlr_drm_connector *conn = state->connector;
 	struct wlr_drm_crtc *crtc = conn->crtc;
 	struct wlr_drm_plane *plane = crtc->cursor;
 
 	if (!drm_connector_is_cursor_visible(conn)) {
+		state->cursor_disabled = true;
+		// A plane in the request is checked against its previous commit: a
+		// non-blocking commit fails with EBUSY until that commit reaches
+		// hw_done, which can come after the page-flip event (amdgpu with
+		// adaptive sync). Leave an already disabled plane out of the request.
+		if (plane->committed_disabled && !modeset) {
+			return true;
+		}
 		return plane_disable(req, plane);
 	}
 
@@ -644,12 +652,13 @@ static bool atomic_connector_add(drmModeAtomicReq *req,
 	if (active) {
 		ok = ok && set_primary_plane_props(req, state);
 		if (crtc->cursor) {
-			ok = ok && set_cursor_plane_props(req, state);
+			ok = ok && set_cursor_plane_props(req, state, modeset);
 		}
 	} else {
 		ok = ok && plane_disable(req, crtc->primary);
 		if (crtc->cursor) {
 			ok = ok && plane_disable(req, crtc->cursor);
+			state->cursor_disabled = true;
 		}
 	}
 
