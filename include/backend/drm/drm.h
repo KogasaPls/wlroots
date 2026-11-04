@@ -37,6 +37,8 @@ struct wlr_drm_plane {
 	uint64_t current_release_point;
 	/* Viewport belonging to the last committed fb */
 	struct wlr_drm_viewport viewport;
+	/* The last successful commit left this plane disabled */
+	bool committed_disabled;
 
 	struct wlr_drm_format_set formats;
 
@@ -167,6 +169,7 @@ struct wlr_drm_connector_state {
 	bool vrr_enabled;
 	uint32_t colorspace;
 	uint32_t hdr_output_metadata;
+	bool cursor_disabled;
 };
 
 /**

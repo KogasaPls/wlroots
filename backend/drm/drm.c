@@ -583,6 +583,7 @@ static void drm_connector_apply_commit(const struct wlr_drm_connector_state *sta
 	crtc->primary->viewport = state->primary_viewport;
 	if (crtc->cursor != NULL) {
 		drm_fb_copy(&crtc->cursor->queued_fb, state->cursor_fb);
+		crtc->cursor->committed_disabled = state->cursor_disabled;
 	}
 	drm_fb_clear(&conn->cursor_pending_fb);
 
