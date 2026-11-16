@@ -1,3 +1,8 @@
+#include <wayland-server-core.h>
+#include <wlr/backend/headless.h>
+#include <wlr/render/allocator.h>
+#include <wlr/render/pixman.h>
+#include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_scene.h>
 #include <types/wlr_scene.h>
 
@@ -511,6 +516,70 @@ static void test_nodes_in_box_early_exit(void) {
 	wlr_scene_node_destroy(&scene->tree.node);
 }
 
+struct outputs_update_counter {
+	struct wl_listener listener;
+	int count;
+};
+
+static void handle_outputs_update(struct wl_listener *listener, void *data) {
+	struct outputs_update_counter *counter = wl_container_of(listener, counter, listener);
+	counter->count++;
+}
+
+// A buffer on an output is told its outputs again when the output's image
+// description changes, so surfaces can be sent a new preferred description
+static void test_image_description_commit_updates_outputs(void) {
+	struct wl_display *display = wl_display_create();
+	assert(display);
+	struct wlr_backend *backend =
+		wlr_headless_backend_create(wl_display_get_event_loop(display));
+	assert(backend);
+	struct wlr_renderer *renderer = wlr_pixman_renderer_create();
+	assert(renderer);
+	struct wlr_allocator *allocator = wlr_allocator_autocreate(backend, renderer);
+	assert(allocator);
+	assert(wlr_backend_start(backend));
+
+	struct wlr_output *output = wlr_headless_add_output(backend, 100, 100);
+	assert(output);
+	assert(wlr_output_init_render(output, allocator, renderer));
+	struct wlr_output_state enable;
+	wlr_output_state_init(&enable);
+	wlr_output_state_set_enabled(&enable, true);
+	assert(wlr_output_commit_state(output, &enable));
+	wlr_output_state_finish(&enable);
+
+	struct wlr_scene *scene = wlr_scene_create();
+	assert(scene);
+	struct wlr_scene_output *scene_output = wlr_scene_output_create(scene, output);
+	assert(scene_output);
+
+	struct wlr_scene_buffer *buffer = wlr_scene_buffer_create(&scene->tree, NULL);
+	assert(buffer);
+	struct outputs_update_counter counter = { .listener.notify = handle_outputs_update };
+	wl_signal_add(&buffer->events.outputs_update, &counter.listener);
+	wlr_scene_buffer_set_dest_size(buffer, 50, 50);
+	assert(buffer->active_outputs != 0);
+	int before = counter.count;
+
+	struct wlr_output_state state;
+	wlr_output_state_init(&state);
+	state.committed = WLR_OUTPUT_STATE_IMAGE_DESCRIPTION;
+	struct wlr_output_event_commit event = { .output = output, .state = &state };
+	wl_signal_emit_mutable(&output->events.commit, &event);
+	wlr_output_state_finish(&state);
+
+	assert(counter.count == before + 1);
+
+	wl_list_remove(&counter.listener.link);
+	wlr_scene_node_destroy(&scene->tree.node);
+	wlr_output_destroy(output);
+	wlr_allocator_destroy(allocator);
+	wlr_renderer_destroy(renderer);
+	wlr_backend_destroy(backend);
+	wl_display_destroy(display);
+}
+
 int main(void) {
 #ifdef NDEBUG
 	fprintf(stderr, "NDEBUG must be disabled for tests\n");
@@ -533,6 +602,7 @@ int main(void) {
 	test_nodes_in_box_subtree();
 	test_nodes_in_box_disabled();
 	test_nodes_in_box_early_exit();
+	test_image_description_commit_updates_outputs();
 
 	return 0;
 }
