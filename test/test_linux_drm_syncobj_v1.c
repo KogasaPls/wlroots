@@ -13,6 +13,7 @@
 #include <wlr/types/wlr_single_pixel_buffer_v1.h>
 #include "linux-drm-syncobj-v1-client-protocol.h"
 #include "single-pixel-buffer-v1-client-protocol.h"
+#include "types/wlr_commit_deferral.h"
 
 struct fixture {
 	struct wl_display *server, *conn;
@@ -77,6 +78,80 @@ static void check_timeline_point(struct wlr_drm_syncobj_timeline *timeline,
 	assert(signaled == expected);
 }
 
+struct waiter_check {
+	struct wlr_drm_syncobj_timeline_waiter waiter;
+	bool fired;
+};
+
+static void handle_waiter_ready(struct wlr_drm_syncobj_timeline_waiter *waiter) {
+	struct waiter_check *check = wl_container_of(waiter, check, waiter);
+	check->fired = true;
+}
+
+static void test_wait_before_submit(struct wl_event_loop *loop, int fd) {
+	struct wlr_drm_syncobj_timeline *timeline = wlr_drm_syncobj_timeline_create(fd);
+	assert(timeline);
+	struct waiter_check check = {0};
+	assert(wlr_drm_syncobj_timeline_waiter_init(&check.waiter, timeline, 1, 0,
+		loop, handle_waiter_ready));
+	assert(wl_event_loop_dispatch(loop, 0) == 0);
+	assert(!check.fired);
+	assert(wlr_drm_syncobj_timeline_signal(timeline, 1));
+	assert(wl_event_loop_dispatch(loop, 1000) == 0);
+	assert(check.fired);
+	wlr_drm_syncobj_timeline_waiter_finish(&check.waiter);
+	wlr_drm_syncobj_timeline_unref(timeline);
+}
+
+static void test_explicit_fd_budget(struct fixture *ctx,
+		struct wlr_drm_syncobj_timeline *timeline, struct wl_buffer *buffer) {
+	int fd = wlr_drm_syncobj_timeline_export(timeline);
+	assert(fd >= 0);
+	struct wp_linux_drm_syncobj_timeline_v1 *points =
+		wp_linux_drm_syncobj_manager_v1_import_timeline(ctx->syncobj, fd);
+	close(fd);
+
+	enum { capacity = COMMIT_DEFERRAL_MAX_CLIENT_FDS / 2 };
+	struct wl_surface *surfaces[capacity + 1];
+	struct wp_linux_drm_syncobj_surface_v1 *sync[capacity + 1];
+	for (size_t i = 0; i <= capacity; i++) {
+		surfaces[i] = wl_compositor_create_surface(ctx->compositor);
+		wl_surface_attach(surfaces[i], buffer, 0, 0);
+		wl_surface_commit(surfaces[i]);
+		sync[i] = wp_linux_drm_syncobj_manager_v1_get_surface(ctx->syncobj, surfaces[i]);
+		uint32_t acquire = 100 + 2 * i;
+		wp_linux_drm_syncobj_surface_v1_set_acquire_point(sync[i], points, 0, acquire);
+		wp_linux_drm_syncobj_surface_v1_set_release_point(sync[i], points, 0, acquire + 1);
+		wl_surface_attach(surfaces[i], buffer, 0, 0);
+		wl_surface_commit(surfaces[i]);
+		dispatch(ctx);
+	}
+	size_t waiting = 0;
+	for (size_t i = 0; i <= capacity; i++) {
+		struct wlr_surface *surface = server_side_surface(ctx, surfaces[i]);
+		assert(surface->current.buffer_width == 1);
+		waiting += wl_list_length(&surface->cached);
+		wp_linux_drm_syncobj_surface_v1_destroy(sync[i]);
+		wl_surface_destroy(surfaces[i]);
+	}
+	assert(waiting == capacity);
+	wp_linux_drm_syncobj_timeline_v1_destroy(points);
+	dispatch(ctx);
+}
+
+struct implicit_gate_check {
+	struct wl_listener client_commit;
+	struct wlr_surface *surface;
+	bool inspected;
+};
+
+static void check_implicit_commit(struct wl_listener *listener, void *data) {
+	struct implicit_gate_check *check = wl_container_of(listener, check, client_commit);
+	enum commit_deferral_gate gate = commit_deferral_gate_surface(check->surface);
+	assert(gate == COMMIT_DEFERRAL_GATE_INSPECT || gate == COMMIT_DEFERRAL_GATE_NO_FENCE_API);
+	check->inspected = true;
+}
+
 int main(void) {
 #ifdef NDEBUG
 	fputs("NDEBUG must be disabled for tests\n", stderr);
@@ -96,6 +171,7 @@ int main(void) {
 		close(fd);
 		return 77;
 	}
+	test_wait_before_submit(ctx.loop, fd);
 	assert(wlr_compositor_create(ctx.server, 1, NULL));
 	assert(wlr_single_pixel_buffer_manager_v1_create(ctx.server));
 	int pair[2];
@@ -147,9 +223,16 @@ int main(void) {
 	check_timeline_point(timeline, 2, false);
 
 	// The previous buffer stays in use until replaced by an implicit commit.
+	struct implicit_gate_check gate = {
+		.client_commit.notify = check_implicit_commit,
+		.surface = server_surface,
+	};
+	wl_signal_add(&server_surface->events.client_commit, &gate.client_commit);
 	wl_surface_attach(surface, buffer, 0, 0);
 	wl_surface_commit(surface);
 	dispatch(&ctx);
+	wl_list_remove(&gate.client_commit.link);
+	assert(gate.inspected);
 	assert(!wlr_linux_drm_syncobj_v1_get_surface_state(server_surface));
 	check_timeline_point(timeline, 2, true);
 	check_timeline_point(timeline, 4, false);
@@ -183,6 +266,7 @@ int main(void) {
 	wl_surface_destroy(surface);
 	dispatch(&ctx);
 	check_timeline_point(timeline, 8, true);
+	test_explicit_fd_budget(&ctx, timeline, buffer);
 	wl_buffer_destroy(buffer);
 	wp_single_pixel_buffer_manager_v1_destroy(ctx.pixel_manager);
 	wp_linux_drm_syncobj_manager_v1_destroy(ctx.syncobj);

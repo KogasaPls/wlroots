@@ -1370,6 +1370,382 @@ void commit_deferral_finish(struct commit_deferral *deferral,
 	wlr_surface_unlock_cached(surface, cached_seq);
 }
 
+// Deferral of commits carrying a dmabuf with outstanding implicit fences.
+struct surface_implicit_sync_waiter {
+	struct wlr_surface *surface;
+	uint32_t cached_seq;
+	size_t remaining;
+	int fds[WLR_DMABUF_MAX_PLANES];
+	struct wl_event_source *sources[WLR_DMABUF_MAX_PLANES];
+	struct commit_deferral deferral;
+	bool destroying;
+	struct wl_listener surface_destroy;
+};
+
+static void surface_implicit_sync_waiter_destroy(
+		struct surface_implicit_sync_waiter *waiter) {
+	if (waiter == NULL) {
+		return;
+	}
+	if (waiter->destroying) {
+		// commit_deferral_finish() below applies the commit, which runs
+		// compositor code; if that destroys the surface our destroy listener
+		// re-enters here. Everything is already detached by then.
+		return;
+	}
+	waiter->destroying = true;
+
+	// Detach every way back into this waiter *before* unlocking, for the same
+	// reason.
+	wl_list_remove(&waiter->surface_destroy.link);
+	for (size_t i = 0; i < WLR_DMABUF_MAX_PLANES; i++) {
+		if (waiter->sources[i] != NULL) {
+			wl_event_source_remove(waiter->sources[i]);
+			waiter->sources[i] = NULL;
+			close(waiter->fds[i]);
+		}
+	}
+
+	// Releasing this update can make its entire transaction runnable.
+	commit_deferral_finish(&waiter->deferral, waiter->surface,
+		waiter->cached_seq);
+	free(waiter);
+}
+
+// Give up on this commit's buffer and let the rest of its state apply. Used
+// for every fail-closed path once a waiter exists; the deferred state is
+// identified by seq, so it does not matter whether it is still the pending
+// state or has since been cached.
+static void surface_implicit_sync_waiter_drop_buffer(
+		struct surface_implicit_sync_waiter *waiter) {
+	struct wlr_buffer *buffer = commit_deferral_take_discarded_buffer(
+		waiter->surface, waiter->cached_seq);
+	surface_implicit_sync_waiter_destroy(waiter);
+	wlr_buffer_unlock(buffer);
+}
+
+// Readability means that the fence has completed. Linux also reports POLLIN
+// for a fence completed with a GPU error. This check establishes readiness;
+// it cannot determine whether rendering produced valid pixels.
+static bool sync_file_signalled(int fd, bool *error) {
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	int ret = poll(&pfd, 1, 0);
+	if (ret < 0) {
+		*error = true;
+		return false;
+	}
+	if (ret == 0) {
+		return false;
+	}
+	if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+		*error = true;
+		return false;
+	}
+	return (pfd.revents & POLLIN) != 0;
+}
+
+// True when every sync file this waiter still holds has signalled.
+static bool surface_implicit_sync_waiter_ready(
+		struct surface_implicit_sync_waiter *waiter, bool *error) {
+	for (size_t i = 0; i < WLR_DMABUF_MAX_PLANES; i++) {
+		if (waiter->sources[i] == NULL) {
+			continue;
+		}
+		if (!sync_file_signalled(waiter->fds[i], error)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static int implicit_sync_handle_sync_file_ready(int fd, uint32_t mask,
+		void *data) {
+	struct surface_implicit_sync_waiter *waiter = data;
+
+	// The event only says the fd woke up. Whether the fence signalled is a
+	// separate question, and the answer is not "yes" merely because the event
+	// loop called us: WL_EVENT_ERROR and WL_EVENT_HANGUP arrive here too.
+	bool error = (mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) != 0;
+	if (!error && !sync_file_signalled(fd, &error)) {
+		// Level-triggered readability that poll() then disagrees with cannot
+		// happen for a sync file. Treat it as an unreadable fence rather than
+		// leaving a source armed that would wake us forever.
+		error = true;
+	}
+
+	// Retire this fd either way.
+	for (size_t i = 0; i < WLR_DMABUF_MAX_PLANES; i++) {
+		if (waiter->sources[i] != NULL && waiter->fds[i] == fd) {
+			wl_event_source_remove(waiter->sources[i]);
+			waiter->sources[i] = NULL;
+			close(fd);
+			waiter->deferral.cost.fds -= COMMIT_DEFERRAL_FDS_PER_WATCH;
+			break;
+		}
+	}
+
+	if (error) {
+		wlr_log(WLR_ERROR, "Sync file for a deferred commit reported an error "
+			"instead of signalling; dropping the buffer (surface %p)",
+			(void *)waiter->surface);
+		surface_implicit_sync_waiter_drop_buffer(waiter);
+		return 0;
+	}
+
+	assert(waiter->remaining > 0);
+	if (--waiter->remaining == 0) {
+		surface_implicit_sync_waiter_destroy(waiter);
+	}
+	return 0;
+}
+
+static void implicit_sync_handle_surface_destroy(struct wl_listener *listener,
+		void *data) {
+	struct surface_implicit_sync_waiter *waiter =
+		wl_container_of(listener, waiter, surface_destroy);
+
+	// Drop the buffer rather than simply finishing. Finishing releases the
+	// cached-state locks, which applies the commit — and the fences have not
+	// signalled, so that is the one thing this must never do. The surface being
+	// on its way out is not an excuse: wlr_surface.events.destroy has no
+	// ordering guarantee, so whether a scene node has already detached and
+	// stopped looking at this surface's current buffer is luck, and luck is not
+	// an invariant. Without the buffer there is no fence left to inherit and
+	// the remainder applies harmlessly.
+	surface_implicit_sync_waiter_drop_buffer(waiter);
+}
+
+// A repaint is about to start on an output this surface is on. If the buffer's
+// fences have signalled since the last dispatch, apply now so the new content
+// joins this repaint instead of the next one; the readable sync files would
+// have woken us a moment later regardless. If any is still unsignaled, keep
+// deferring — applying here would put the client's unfinished GPU work back
+// into the render pass that is about to be submitted.
+static void implicit_sync_apply_if_ready(struct commit_deferral *deferral) {
+	struct surface_implicit_sync_waiter *waiter =
+		wl_container_of(deferral, waiter, deferral);
+	bool error = false;
+	if (!surface_implicit_sync_waiter_ready(waiter, &error)) {
+		if (error) {
+			surface_implicit_sync_waiter_drop_buffer(waiter);
+		}
+		return;
+	}
+	surface_implicit_sync_waiter_destroy(waiter);
+}
+
+// This commit is over one of the deferral budgets. Drop its buffer; the rest
+// of its state then applies as an ordinary bufferless commit. The unsignaled
+// fences belong to the dmabuf, so letting go of the buffer is exactly what
+// makes applying the remainder safe.
+static void implicit_sync_coalesce(struct commit_deferral *deferral) {
+	struct surface_implicit_sync_waiter *waiter =
+		wl_container_of(deferral, waiter, deferral);
+	surface_implicit_sync_waiter_drop_buffer(waiter);
+}
+
+void commit_deferral_defer_pending_on_fences(struct wlr_surface *surface,
+		struct wl_event_loop *loop, int *fds, size_t n, size_t bytes) {
+	assert(n > 0 && n <= WLR_DMABUF_MAX_PLANES);
+
+	struct surface_implicit_sync_waiter *waiter = calloc(1, sizeof(*waiter));
+	if (waiter == NULL) {
+		goto fail_closed;
+	}
+	commit_deferral_init(&waiter->deferral);
+
+	for (size_t i = 0; i < n; i++) {
+		waiter->sources[i] = wl_event_loop_add_fd(loop, fds[i],
+			WL_EVENT_READABLE, implicit_sync_handle_sync_file_ready, waiter);
+		if (waiter->sources[i] == NULL) {
+			for (size_t j = 0; j < i; j++) {
+				wl_event_source_remove(waiter->sources[j]);
+			}
+			free(waiter);
+			waiter = NULL;
+			goto fail_closed;
+		}
+		waiter->fds[i] = fds[i];
+	}
+
+	waiter->surface = surface;
+	waiter->remaining = n;
+	waiter->cached_seq = wlr_surface_lock_pending(surface);
+	waiter->surface_destroy.notify = implicit_sync_handle_surface_destroy;
+	wl_signal_add(&surface->events.destroy, &waiter->surface_destroy);
+
+	// Last: this may coalesce a deferral of the same surface or client —
+	// including this one — which applies that commit. Everything this waiter
+	// owns has to be in place before that can run, and nothing may touch
+	// `waiter` afterwards.
+	commit_deferral_start(&waiter->deferral, surface, waiter->cached_seq,
+		(struct commit_deferral_cost){
+			.bytes = bytes,
+			.fds = n * COMMIT_DEFERRAL_FDS_PER_WATCH,
+		}, implicit_sync_apply_if_ready, implicit_sync_coalesce);
+	return;
+
+fail_closed:
+	// No waiter, so nothing will ever tell us these fences signalled. The
+	// commit must not go on to the renderer carrying them.
+	for (size_t i = 0; i < n; i++) {
+		close(fds[i]);
+	}
+	wlr_log(WLR_ERROR, "Failed to defer a commit on its unsignaled implicit "
+		"fences; dropping the buffer (surface %p)", (void *)surface);
+	wlr_buffer_unlock(commit_deferral_take_discarded_buffer(surface, surface->pending.seq));
+}
+
+// Whether this system can observe implicit fences at all. Cached: it is a
+// property of the running kernel, not of the buffer.
+static bool implicit_fence_api_available(void) {
+	static int available = -1;
+	if (available == -1) {
+		available = dmabuf_check_sync_file_import_export();
+		if (!available) {
+			wlr_log(WLR_INFO, "DMA_BUF_IOCTL_EXPORT_SYNC_FILE is unavailable; "
+				"commits will not be deferred on implicit fences");
+		}
+	}
+	return available;
+}
+
+enum commit_deferral_gate commit_deferral_gate_surface(
+		struct wlr_surface *surface) {
+	if (!commit_fence_deferral_enabled()) {
+		return COMMIT_DEFERRAL_GATE_DISABLED;
+	}
+
+	if (!(surface->pending.committed & WLR_SURFACE_STATE_BUFFER) ||
+			surface->pending.buffer == NULL) {
+		return COMMIT_DEFERRAL_GATE_NO_BUFFER;
+	}
+
+	// Explicit-sync surfaces are synchronized exclusively via their acquire
+	// point (the protocol disables implicit synchronization for them), and
+	// linux-drm-syncobj-v1 defers their commits itself. Leftover implicit
+	// fences on such a buffer can reflect unrelated or later GPU work, and in
+	// the worst case a circular wait: client work queued against the same
+	// buffer, gated on the release point, with implicit fences attached.
+	if (linux_drm_syncobj_v1_has_surface_resource(surface)) {
+		return COMMIT_DEFERRAL_GATE_EXPLICIT_SYNC;
+	}
+
+	// Other commit constraints can become ready before the buffer does.
+	if (!implicit_fence_api_available()) {
+		// Deliberately not fail-closed. This is a missing kernel capability,
+		// not a failure to inspect a particular buffer: failing closed would
+		// strip the buffer off every implicitly-synced commit on the system
+		// and display nothing at all. Such a kernel gets upstream behaviour,
+		// including upstream's exposure to the stall.
+		return COMMIT_DEFERRAL_GATE_NO_FENCE_API;
+	}
+
+	return COMMIT_DEFERRAL_GATE_INSPECT;
+}
+
+enum implicit_fence_collect commit_deferral_collect_implicit_fences(
+		struct wlr_buffer *buffer, int *fds, size_t *n) {
+	*n = 0;
+
+	struct wlr_dmabuf_attributes attribs;
+	if (!wlr_buffer_get_dmabuf(buffer, &attribs)) {
+		// Not a DMA-BUF: a wl_shm buffer, which the client wrote with the CPU
+		// and which carries no GPU fences for the compositor to inherit.
+		return IMPLICIT_FENCE_COLLECT_NONE;
+	}
+
+	for (int i = 0; i < attribs.n_planes; i++) {
+		bool duplicate = false;
+		for (int j = 0; j < i; j++) {
+			if (attribs.fd[j] == attribs.fd[i]) {
+				duplicate = true;
+				break;
+			}
+		}
+		if (duplicate) {
+			continue;
+		}
+
+		// The fences a reader would wait for.
+		int fd = dmabuf_export_sync_file(attribs.fd[i], DMA_BUF_SYNC_READ);
+		if (fd < 0) {
+			// This plane's synchronization state is unknown, so the buffer's
+			// is too. Fail closed rather than assume it is idle.
+			goto fail;
+		}
+
+		bool error = false;
+		if (sync_file_signalled(fd, &error)) {
+			close(fd);
+			continue;
+		}
+		if (error) {
+			close(fd);
+			goto fail;
+		}
+
+		fds[(*n)++] = fd;
+	}
+
+	return *n == 0 ?
+		IMPLICIT_FENCE_COLLECT_NONE : IMPLICIT_FENCE_COLLECT_SOME;
+
+fail:
+	for (size_t i = 0; i < *n; i++) {
+		close(fds[i]);
+	}
+	*n = 0;
+	return IMPLICIT_FENCE_COLLECT_UNINSPECTABLE;
+}
+
+static void commit_deferral_defer_for_implicit_fences_inner(
+		struct wlr_surface *surface, struct wl_client *client) {
+	if (commit_deferral_gate_surface(surface) !=
+			COMMIT_DEFERRAL_GATE_INSPECT) {
+		return;
+	}
+
+	int fds[WLR_DMABUF_MAX_PLANES];
+	size_t n = 0;
+	switch (commit_deferral_collect_implicit_fences(
+			surface->pending.buffer, fds, &n)) {
+	case IMPLICIT_FENCE_COLLECT_NONE:
+		return;
+	case IMPLICIT_FENCE_COLLECT_UNINSPECTABLE:
+		wlr_log(WLR_ERROR, "Could not read the implicit fences of a committed "
+			"buffer; dropping it (surface %p)", (void *)surface);
+		wlr_buffer_unlock(commit_deferral_take_discarded_buffer(surface, surface->pending.seq));
+		return;
+	case IMPLICIT_FENCE_COLLECT_SOME:
+		break;
+	}
+
+	wlr_log(WLR_DEBUG, "Deferring commit for %zu unsignaled implicit "
+		"fence(s) on surface %p", n, (void *)surface);
+
+	struct wl_event_loop *loop =
+		wl_display_get_event_loop(wl_client_get_display(client));
+	commit_deferral_defer_pending_on_fences(surface, loop, fds, n,
+		commit_deferral_buffer_bytes(surface->pending.buffer));
+}
+
+bool commit_deferral_defer_for_implicit_fences(
+		struct wlr_surface *surface, struct wl_client *client) {
+	// Discarding an uninspectable buffer releases it and may run listeners.
+
+	struct enforce_guard guard = {0};
+	guard.surface_destroy.notify = handle_enforce_surface_destroy;
+	wl_signal_add(&surface->events.destroy, &guard.surface_destroy);
+	wl_list_init(&guard.client_destroy.link);
+
+	commit_deferral_defer_for_implicit_fences_inner(surface, client);
+
+	bool survived = !guard.gone;
+	wl_list_remove(&guard.surface_destroy.link);
+	return survived;
+}
+
 void commit_deferral_discard_pending(struct wlr_surface *surface) {
 	assert(surface->handling_commit);
 	surface->pending_rejected = true;
