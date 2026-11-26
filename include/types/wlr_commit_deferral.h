@@ -69,6 +69,10 @@ struct commit_deferral {
 // without registering it.
 void commit_deferral_init(struct commit_deferral *deferral);
 
+// Inspect a finalized attachment before caching or applying it. Returns false
+// if a release listener destroyed the surface.
+bool commit_deferral_defer_for_implicit_fences(struct wlr_surface *surface,
+	struct wl_client *client);
 
 // Charge a newly cached state when a live deferral can hold up its transaction.
 void commit_deferral_count_cached(struct wlr_surface *surface,
@@ -129,5 +133,48 @@ void commit_deferral_post_client_error(struct wl_client *client,
 
 // Estimate storage retained by the buffer for budget accounting.
 size_t commit_deferral_buffer_bytes(struct wlr_buffer *buffer);
+
+// Whether a pending attachment needs implicit fence inspection.
+enum commit_deferral_gate {
+	// Deferral is switched off (WLR_COMMIT_FENCE_DEFERRAL=0).
+	COMMIT_DEFERRAL_GATE_DISABLED,
+	// No new buffer in this commit, so no fences to wait for.
+	COMMIT_DEFERRAL_GATE_NO_BUFFER,
+	// linux-drm-syncobj-v1 owns this surface's synchronization.
+	COMMIT_DEFERRAL_GATE_EXPLICIT_SYNC,
+	// The kernel has no DMA_BUF_IOCTL_EXPORT_SYNC_FILE, so implicit fences
+	// cannot be observed at all on this system.
+	COMMIT_DEFERRAL_GATE_NO_FENCE_API,
+	// Inspect the buffer's implicit fences and defer if any is unsignaled.
+	COMMIT_DEFERRAL_GATE_INSPECT,
+};
+
+// Inspect the protocol and buffer state before exporting any DMA-BUF fences.
+enum commit_deferral_gate commit_deferral_gate_surface(
+	struct wlr_surface *surface);
+
+enum implicit_fence_collect {
+	// The buffer has no such fences: either it is not a DMA-BUF at all (a
+	// wl_shm buffer the client filled with the CPU), or every fence it has is
+	// already signalled.
+	IMPLICIT_FENCE_COLLECT_NONE,
+	// At least one fence is unsignaled, and the sync files naming them have
+	// been handed to the caller.
+	IMPLICIT_FENCE_COLLECT_SOME,
+	// A plane's fences could not be read, so nothing can be concluded about
+	// the buffer. Distinct from NONE on purpose: "I could not look" must never
+	// be recorded as "there was nothing there".
+	IMPLICIT_FENCE_COLLECT_UNINSPECTABLE,
+};
+
+// Export read fences into fds (capacity WLR_DMABUF_MAX_PLANES). The caller owns
+// the n returned descriptors.
+enum implicit_fence_collect commit_deferral_collect_implicit_fences(
+	struct wlr_buffer *buffer, int *fds, size_t *n);
+
+// Takes ownership of all n outstanding descriptors, including on failure. The
+// caller has finalized the pending buffer.
+void commit_deferral_defer_pending_on_fences(struct wlr_surface *surface,
+	struct wl_event_loop *loop, int *fds, size_t n, size_t bytes);
 
 #endif
