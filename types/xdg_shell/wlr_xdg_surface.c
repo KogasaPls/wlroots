@@ -3,6 +3,7 @@
 #include <string.h>
 #include <wlr/util/box.h>
 #include <wlr/util/log.h>
+#include "types/wlr_subcompositor.h"
 #include "types/wlr_xdg_shell.h"
 
 static void xdg_surface_configure_destroy(
@@ -26,6 +27,7 @@ static void xdg_surface_configure_destroy(
 static void reset_xdg_surface(struct wlr_xdg_surface *surface) {
 	surface->configured = false;
 	surface->initialized = false;
+	surface->deferred_geometry = (struct wlr_box){0};
 
 	struct wlr_xdg_popup *popup, *popup_tmp;
 	wl_list_for_each_safe(popup, popup_tmp, &surface->popups, link) {
@@ -258,9 +260,12 @@ static const struct xdg_surface_interface xdg_surface_implementation = {
 // mapped and surface extents are computed correctly.
 static void update_geometry(struct wlr_xdg_surface *surface) {
 	if (!wlr_box_empty(&surface->current.geometry)) {
-		if ((surface->current.committed & WLR_XDG_SURFACE_STATE_WINDOW_GEOMETRY) != 0) {
-			struct wlr_box *geom = &surface->geometry;
-			wlr_surface_get_extents(surface->surface, geom);
+		bool discarded = surface->surface->current.committed & WLR_SURFACE_STATE_BUFFER_DISCARDED;
+		if (surface->current.committed & WLR_XDG_SURFACE_STATE_WINDOW_GEOMETRY) {
+			// Clamp once against this update's submitted extents. A later
+			// replacement may have another size or different subsurfaces.
+			struct wlr_box *geom = &surface->deferred_geometry;
+			surface_get_extents(surface->surface, geom, true);
 
 			wlr_box_intersection(geom, geom, &surface->current.geometry);
 			if (wlr_box_empty(geom)) {
@@ -273,6 +278,10 @@ static void update_geometry(struct wlr_xdg_surface *surface) {
 				// would result in strange state when the client commits a buffer later
 				*geom = surface->current.geometry;
 			}
+		}
+		if (!discarded && !wlr_box_empty(&surface->deferred_geometry)) {
+			surface->geometry = surface->deferred_geometry;
+			surface->deferred_geometry = (struct wlr_box){0};
 		}
 	} else {
 		wlr_surface_get_extents(surface->surface, &surface->geometry);

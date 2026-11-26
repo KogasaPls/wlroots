@@ -30,9 +30,9 @@ struct wlr_drm_syncobj_merger *wlr_drm_syncobj_merger_ref(
 
 /**
  * Target timeline point is materialized when all inputs are, and the merger is
- * destroyed.
+ * destroyed. Returns false if publishing the destination point fails.
  */
-void wlr_drm_syncobj_merger_unref(struct wlr_drm_syncobj_merger *merger);
+bool wlr_drm_syncobj_merger_unref(struct wlr_drm_syncobj_merger *merger);
 /**
  * Add a new timeline point to wait for.
  *

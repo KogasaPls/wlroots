@@ -14,6 +14,8 @@
 #include "linux-drm-syncobj-v1-protocol.h"
 #include "render/dmabuf.h"
 #include "render/drm_syncobj_merger.h"
+#include "types/wlr_commit_deferral.h"
+#include "types/wlr_linux_drm_syncobj_v1.h"
 
 #define LINUX_DRM_SYNCOBJ_V1_VERSION 1
 
@@ -32,6 +34,19 @@ struct wlr_linux_drm_syncobj_surface_v1_commit {
 	struct wlr_surface *surface;
 	struct wlr_drm_syncobj_timeline_waiter waiter;
 	uint32_t cached_seq;
+
+	// The point being waited on. The waiter keeps its copy private, and both
+	// the deferral's early-apply hook and its readiness handler re-check it.
+	struct wlr_drm_syncobj_timeline *timeline;
+	uint64_t point;
+
+	// Whether this commit is being held until the acquire point signals
+	// (deferral enabled) rather than until it merely materializes (upstream
+	// behaviour, WLR_COMMIT_FENCE_DEFERRAL=0).
+	bool deferred;
+	// Only started when deferred.
+	struct commit_deferral deferral;
+	bool destroying;
 
 	struct wl_listener surface_destroy;
 };
@@ -129,11 +144,16 @@ static const struct wp_linux_drm_syncobj_surface_v1_interface surface_impl = {
 	.set_release_point = surface_handle_set_release_point,
 };
 
-static void surface_synced_finish_state(void *_state) {
-	struct wlr_linux_drm_syncobj_surface_v1_state *state = _state;
+static bool surface_state_reset(struct wlr_linux_drm_syncobj_surface_v1_state *state) {
 	wlr_drm_syncobj_timeline_unref(state->acquire_timeline);
 	wlr_drm_syncobj_timeline_unref(state->release_timeline);
-	wlr_drm_syncobj_merger_unref(state->release_merger);
+	bool ok = wlr_drm_syncobj_merger_unref(state->release_merger);
+	*state = (struct wlr_linux_drm_syncobj_surface_v1_state){0};
+	return ok;
+}
+
+static void surface_synced_finish_state(void *state) {
+	surface_state_reset(state);
 }
 
 static void surface_handle_resource_destroy(struct wl_resource *resource) {
@@ -146,8 +166,7 @@ static void surface_handle_resource_destroy(struct wl_resource *resource) {
 	// Only uncommitted points belong to the destroyed protocol object.
 	// Cached and current points stay with the wl_surface buffer they describe.
 	surface->resource = NULL;
-	surface_synced_finish_state(&surface->pending);
-	surface->pending = (struct wlr_linux_drm_syncobj_surface_v1_state){0};
+	surface_state_reset(&surface->pending);
 }
 
 static void surface_addon_handle_surface_destroy(struct wlr_addon *addon) {
@@ -202,34 +221,179 @@ static struct wlr_linux_drm_syncobj_surface_v1 *surface_from_wlr_surface(
 }
 
 static void surface_commit_destroy(struct wlr_linux_drm_syncobj_surface_v1_commit *commit) {
-	wlr_surface_unlock_cached(commit->surface, commit->cached_seq);
+	if (commit == NULL) {
+		return;
+	}
+	if (commit->destroying) {
+		// commit_deferral_finish() below applies the commit, which runs
+		// compositor code; if that destroys the surface our destroy listener
+		// re-enters here. Everything is already detached at that point, so
+		// there is nothing left to do but let the outer call finish.
+		return;
+	}
+	commit->destroying = true;
+
+	// Detach every way back into this commit *before* unlocking, for the same
+	// reason.
 	wl_list_remove(&commit->surface_destroy.link);
 	wlr_drm_syncobj_timeline_waiter_finish(&commit->waiter);
+
+	// Only now that nothing can call back in to check the point again.
+	wlr_drm_syncobj_timeline_unref(commit->timeline);
+	commit->timeline = NULL;
+
+	// Releasing this update can make its entire transaction runnable.
+	commit_deferral_finish(&commit->deferral, commit->surface,
+		commit->cached_seq);
 	free(commit);
+}
+
+// Has the acquire point actually signalled? Deliberately asked again rather
+// than inferred from being called: an unmaterialized point reads as
+// unsignalled here, and the eventfd the waiter watches runs its callback on
+// HANGUP and ERROR too.
+static bool surface_commit_acquire_signalled(
+		struct wlr_linux_drm_syncobj_surface_v1_commit *commit) {
+	bool signalled = false;
+	if (!wlr_drm_syncobj_timeline_check(commit->timeline, commit->point,
+			DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &signalled)) {
+		return false;
+	}
+	return signalled;
+}
+
+void linux_drm_syncobj_v1_discard_buffer(struct wlr_surface *surface,
+		struct wlr_surface_state *state) {
+	struct wlr_linux_drm_syncobj_surface_v1 *syncobj_surface =
+		surface_from_wlr_surface(surface);
+	if (syncobj_surface == NULL) {
+		return;
+	}
+	struct wlr_linux_drm_syncobj_surface_v1_state *points =
+		wlr_surface_synced_get_state(&syncobj_surface->synced, state);
+	struct wl_client *client = wl_resource_get_client(surface->resource);
+	if (!surface_state_reset(points)) {
+		commit_deferral_post_client_error(client,
+			"failed to signal the release point of a discarded buffer");
+	}
+}
+
+static void surface_commit_drop_buffer(
+		struct wlr_linux_drm_syncobj_surface_v1_commit *commit) {
+	struct wlr_buffer *buffer = commit_deferral_take_discarded_buffer(
+		commit->surface, commit->cached_seq);
+	surface_commit_destroy(commit);
+	wlr_buffer_unlock(buffer);
 }
 
 static void surface_commit_handle_waiter_ready(struct wlr_drm_syncobj_timeline_waiter *waiter) {
 	struct wlr_linux_drm_syncobj_surface_v1_commit *commit =
 		wl_container_of(waiter, commit, waiter);
+
+	// Without deferral this is upstream's materialization wait, and upstream's
+	// contract is that the commit applies once the callback runs.
+	if (!commit->deferred) {
+		surface_commit_destroy(commit);
+		return;
+	}
+
+	// With deferral it is a signal wait, and the callback running is not proof
+	// of one: wlr_drm_syncobj_timeline_waiter runs it on eventfd HANGUP and
+	// ERROR as well, and a failed read of the eventfd is only logged. Applying
+	// on any of those would hand the compositor's render job the very
+	// dependency this defers.
+	if (!surface_commit_acquire_signalled(commit)) {
+		wlr_log(WLR_ERROR, "Acquire point wait for a deferred commit completed "
+			"without the point signalling; dropping the buffer (surface %p)",
+			(void *)commit->surface);
+		surface_commit_drop_buffer(commit);
+		return;
+	}
+
 	surface_commit_destroy(commit);
+}
+
+// A repaint is about to start on an output this surface is on. If the acquire
+// point has signalled since the last dispatch, apply now so the new content
+// joins this repaint rather than the next one. If it has not — including if it
+// has not even materialized — keep deferring: applying here is precisely how
+// the compositor's render job would pick the client's fence back up as a
+// dependency.
+static void surface_commit_apply_if_ready(struct commit_deferral *deferral) {
+	struct wlr_linux_drm_syncobj_surface_v1_commit *commit =
+		wl_container_of(deferral, commit, deferral);
+
+	if (!surface_commit_acquire_signalled(commit)) {
+		return;
+	}
+
+	surface_commit_destroy(commit);
+}
+
+// This commit is over one of the deferral budgets. Drop its buffer and let the
+// rest of its state apply.
+static void surface_commit_coalesce(struct commit_deferral *deferral) {
+	struct wlr_linux_drm_syncobj_surface_v1_commit *commit =
+		wl_container_of(deferral, commit, deferral);
+	surface_commit_drop_buffer(commit);
 }
 
 static void surface_commit_handle_surface_destroy(struct wl_listener *listener,
 		void *data) {
 	struct wlr_linux_drm_syncobj_surface_v1_commit *commit =
 		wl_container_of(listener, commit, surface_destroy);
+
+	// A deferred commit must not be applied here. Destroying it releases the
+	// cached-state locks, which applies the commit, and the acquire point has
+	// not signalled — the surface being torn down does not change what that
+	// hands the compositor's render job. wlr_surface.events.destroy promises no
+	// ordering, so counting on a scene node having detached first would be
+	// counting on luck. Drop the buffer instead; the acquire point goes with
+	// it, the release point is signalled so the client gets its buffer back,
+	// and the rest of the state applies with nothing left to wait on.
+	//
+	// A commit that was never deferred is upstream's materialization wait, and
+	// upstream applies it here. Leave that alone.
+	if (commit->deferred) {
+		surface_commit_drop_buffer(commit);
+		return;
+	}
+
 	surface_commit_destroy(commit);
 }
 
-// Block the surface commit until the fence materializes
+// Hold the surface commit back until its acquire point is usable.
+//
+// Upstream's bar is materialization: the point has a fence, so it can be
+// exported as a sync file and handed to the renderer or to KMS, which then do
+// the waiting. That is what makes a slow client able to freeze the desktop —
+// the wait lands in the compositor's render job, the DRM scheduler stops
+// picking the compositor's entity while its head job has an unmet dependency,
+// and repaints for every other output queue up behind it.
+//
+// With deferral enabled (the default) the bar is instead that the point has
+// actually signalled, so nothing the compositor submits ever refers to the
+// client's unfinished work. The surface keeps showing its previous buffer
+// until then.
 static bool lock_surface_commit(struct wlr_linux_drm_syncobj_surface_v1 *surface,
 		struct wlr_drm_syncobj_timeline *timeline, uint64_t point) {
-	uint32_t flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
+	bool defer = commit_fence_deferral_enabled();
 
-	bool already_materialized = false;
-	if (!wlr_drm_syncobj_timeline_check(timeline, point, flags, &already_materialized)) {
+	// A zero-timeout signal check needs WAIT_FOR_SUBMIT to accept points whose
+	// fence hasn't materialized yet; the eventfd waiter handles unsubmitted
+	// points natively with flags == 0. Without deferral both checks are for
+	// materialization only.
+	uint32_t check_flags = defer ?
+		DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT :
+		DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
+	uint32_t waiter_flags = defer ?
+		0 : DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
+
+	bool already_ready = false;
+	if (!wlr_drm_syncobj_timeline_check(timeline, point, check_flags,
+			&already_ready)) {
 		return false;
-	} else if (already_materialized) {
+	} else if (already_ready) {
 		return true;
 	}
 
@@ -237,21 +401,44 @@ static bool lock_surface_commit(struct wlr_linux_drm_syncobj_surface_v1 *surface
 	if (commit == NULL) {
 		return false;
 	}
+	commit_deferral_init(&commit->deferral);
 
 	struct wl_client *client = wl_resource_get_client(surface->resource);
 	struct wl_display *display = wl_client_get_display(client);
 	struct wl_event_loop *loop = wl_display_get_event_loop(display);
 	if (!wlr_drm_syncobj_timeline_waiter_init(&commit->waiter, timeline, point,
-			flags, loop, surface_commit_handle_waiter_ready)) {
+			waiter_flags, loop, surface_commit_handle_waiter_ready)) {
 		free(commit);
 		return false;
 	}
 
 	commit->surface = surface->surface;
+	// Owned for as long as this commit can be asked whether its point signalled;
+	// see the field's declaration.
+	commit->timeline = wlr_drm_syncobj_timeline_ref(timeline);
+	commit->point = point;
+	commit->deferred = defer;
 	commit->cached_seq = wlr_surface_lock_pending(surface->surface);
 
 	commit->surface_destroy.notify = surface_commit_handle_surface_destroy;
 	wl_signal_add(&surface->surface->events.destroy, &commit->surface_destroy);
+
+	// Only a deferral is registered. A materialization wait is upstream's own
+	// behaviour and is left exactly alone: it has no early-apply to gain, and
+	// nothing may cut it short, because a point that has not materialized
+	// cannot be exported as a sync file at all — Vulkan would submit without
+	// the wait semaphore and sample unfinished GPU work, GLES2 would drop the
+	// texture, and the atomic commit would be rejected.
+	//
+	// This may coalesce a deferral of the same surface or client — including
+	// this one, which frees `commit`. Nothing may touch it afterwards.
+	if (defer) {
+		commit_deferral_start(&commit->deferral, surface->surface,
+			commit->cached_seq, (struct commit_deferral_cost){
+				.bytes = commit_deferral_buffer_bytes(surface->surface->pending.buffer),
+				.fds = COMMIT_DEFERRAL_FDS_PER_WATCH,
+			}, surface_commit_apply_if_ready, surface_commit_coalesce);
+	}
 
 	return true;
 }
@@ -316,14 +503,28 @@ static void surface_handle_client_commit(struct wl_listener *listener,
 			surface->pending.release_timeline, surface->pending.release_point);
 		if (surface->pending.release_merger == NULL) {
 			wl_resource_post_no_memory(surface->resource);
-			surface->surface->pending_rejected = true;
+			commit_deferral_discard_pending(surface->surface);
 			return;
 		}
 	}
 
 	if (surface->pending.acquire_timeline != NULL && !lock_surface_commit(
 			surface, surface->pending.acquire_timeline, surface->pending.acquire_point)) {
+		// Fail closed. The commit could not be held back, so it would otherwise
+		// go on to the renderer with an acquire point that has not signalled —
+		// or has not even materialized, which cannot be exported as a sync file
+		// at all. Rejecting keeps the pending state out of the commit path
+		// entirely; the no-memory error is fatal to the client regardless, so
+		// there is nothing left to be gentle about.
 		wl_resource_post_no_memory(surface->resource);
+		// Deferral-only. Upstream posts the error and returns, leaving the
+		// pending state alone, and WLR_COMMIT_FENCE_DEFERRAL=0 promises exactly
+		// upstream. With deferral on, the commit could not be held back, so the
+		// buffer must not go on to the renderer carrying an acquire point that
+		// has not signalled.
+		if (commit_fence_deferral_enabled()) {
+			commit_deferral_discard_pending(surface->surface);
+		}
 		return;
 	}
 }

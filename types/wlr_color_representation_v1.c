@@ -3,7 +3,6 @@
 #include <stdlib.h>
 
 #include <wlr/render/wlr_renderer.h>
-#include <wlr/types/wlr_buffer.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_color_representation_v1.h>
 #include <wlr/util/addon.h>
@@ -11,7 +10,6 @@
 
 #include "color-representation-v1-protocol.h"
 #include "render/pixel_format.h"
-#include "types/wlr_buffer.h"
 #include "util/mem.h"
 
 #define WP_COLOR_REPRESENTATION_VERSION 1
@@ -91,8 +89,9 @@ struct wlr_color_representation_v1 {
 	// Associate the wlr_color_representation_v1 with a wlr_surface
 	struct wlr_addon addon;
 
+	struct wl_listener surface_client_commit;
 	struct wlr_surface_synced synced;
-	struct wlr_color_representation_v1_surface_state pending, current;
+	struct wlr_color_representation_v1_surface_state pending, submitted, current;
 };
 
 static const struct wp_color_representation_surface_v1_interface color_repr_impl;
@@ -201,20 +200,15 @@ static const struct wp_color_representation_surface_v1_interface color_repr_impl
 	.set_chroma_location = color_repr_handle_set_chroma_location,
 };
 
-static void color_repr_destroy(struct wlr_color_representation_v1 *color_repr) {
-	if (color_repr == NULL) {
-		return;
+static void color_repr_addon_destroy(struct wlr_addon *addon) {
+	struct wlr_color_representation_v1 *color_repr = wl_container_of(addon, color_repr, addon);
+	if (color_repr->resource != NULL) {
+		wl_resource_set_user_data(color_repr->resource, NULL);
 	}
+	wl_list_remove(&color_repr->surface_client_commit.link);
 	wlr_surface_synced_finish(&color_repr->synced);
 	wlr_addon_finish(&color_repr->addon);
-	wl_resource_set_user_data(color_repr->resource, NULL);
 	free(color_repr);
-}
-
-static void color_repr_addon_destroy(struct wlr_addon *addon) {
-	struct wlr_color_representation_v1 *color_repr =
-		wl_container_of(addon, color_repr, addon);
-	color_repr_destroy(color_repr);
 }
 
 static const struct wlr_addon_interface surface_addon_impl = {
@@ -225,7 +219,10 @@ static const struct wlr_addon_interface surface_addon_impl = {
 static void color_repr_handle_resource_destroy(struct wl_resource *resource) {
 	struct wlr_color_representation_v1 *color_repr =
 		color_repr_from_resource(resource);
-	color_repr_destroy(color_repr);
+	if (color_repr != NULL) {
+		color_repr->resource = NULL;
+		color_repr->pending = (struct wlr_color_representation_v1_surface_state){0};
+	}
 }
 
 static void color_repr_manager_handle_destroy(struct wl_client *client,
@@ -237,35 +234,30 @@ static void color_repr_manager_handle_destroy(struct wl_client *client,
 static void surface_synced_commit(struct wlr_surface_synced *synced) {
 	struct wlr_color_representation_v1 *color_repr = wl_container_of(synced, color_repr, synced);
 
-	if (color_repr->current.coefficients == 0 && color_repr->current.range == 0) {
+	if (synced->surface->current.committed & WLR_SURFACE_STATE_BUFFER_DISCARDED) {
+		// The previous buffer still has its own pixel format.
 		return;
 	}
+	color_repr->current = color_repr->submitted;
+}
 
-	uint32_t drm_format = DRM_FORMAT_INVALID;
-	if (color_repr->surface->buffer){
-		drm_format = buffer_get_drm_format(&color_repr->surface->buffer->base);
-	}
-	if (drm_format == DRM_FORMAT_INVALID) {
+static void color_repr_handle_surface_client_commit(struct wl_listener *listener, void *data) {
+	struct wlr_color_representation_v1 *color_repr =
+		wl_container_of(listener, color_repr, surface_client_commit);
+	const struct wlr_color_representation_v1_surface_state *pending = &color_repr->pending;
+	uint32_t format = color_repr->surface->submitted_buffer_format;
+	if (format == DRM_FORMAT_INVALID || (pending->coefficients == 0 && pending->range == 0)) {
 		return;
 	}
-	bool is_ycbcr = pixel_format_is_ycbcr(drm_format);
 
 	bool is_identity_full =
-		color_repr->current.coefficients == WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_IDENTITY &&
-		color_repr->current.range == WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_FULL;
-
-	if (is_ycbcr) {
-		if (is_identity_full) {
-			wl_resource_post_error(color_repr->resource,
-				WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_PIXEL_FORMAT,
-				"unexpected encoding/range for yuv");
-		}
-	} else /* rgb */ {
-		if (!is_identity_full) {
-			wl_resource_post_error(color_repr->resource,
-				WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_PIXEL_FORMAT,
-				"unexpected encoding/range for rgb");
-		}
+		pending->coefficients == WP_COLOR_REPRESENTATION_SURFACE_V1_COEFFICIENTS_IDENTITY &&
+		pending->range == WP_COLOR_REPRESENTATION_SURFACE_V1_RANGE_FULL;
+	bool is_ycbcr = pixel_format_is_ycbcr(format);
+	if (is_ycbcr == is_identity_full) {
+		wlr_surface_reject_pending(color_repr->surface, color_repr->resource,
+			WP_COLOR_REPRESENTATION_SURFACE_V1_ERROR_PIXEL_FORMAT,
+			"unexpected encoding/range for %s", is_ycbcr ? "yuv" : "rgb");
 	}
 }
 
@@ -294,50 +286,52 @@ static struct wlr_color_representation_manager_v1 *manager_from_resource(
 	return wl_resource_get_user_data(resource);
 }
 
+static struct wlr_color_representation_v1 *color_repr_create(struct wlr_surface *surface) {
+	struct wlr_color_representation_v1 *color_repr = calloc(1, sizeof(*color_repr));
+	if (color_repr == NULL) {
+		return NULL;
+	}
+	if (!wlr_surface_synced_init(&color_repr->synced, surface,
+			&surface_synced_impl, &color_repr->pending, &color_repr->submitted)) {
+		free(color_repr);
+		return NULL;
+	}
+	color_repr->surface = surface;
+	color_repr->surface_client_commit.notify = color_repr_handle_surface_client_commit;
+	wl_signal_add(&surface->events.client_commit, &color_repr->surface_client_commit);
+	wlr_addon_init(&color_repr->addon, &surface->addons, NULL, &surface_addon_impl);
+	return color_repr;
+}
+
 static void color_repr_manager_handle_get_surface(struct wl_client *client,
-		struct wl_resource *manager_resource,
-		uint32_t color_repr_id,
+		struct wl_resource *manager_resource, uint32_t color_repr_id,
 		struct wl_resource *surface_resource) {
 	struct wlr_surface *surface = wlr_surface_from_resource(surface_resource);
-
-	// Check if there's already a color-representation attached to
-	// this surface
-	if (color_repr_from_surface(surface) != NULL) {
+	struct wlr_color_representation_v1 *color_repr = color_repr_from_surface(surface);
+	if (color_repr != NULL && color_repr->resource != NULL) {
 		wl_resource_post_error(manager_resource,
 			WP_COLOR_REPRESENTATION_MANAGER_V1_ERROR_SURFACE_EXISTS,
 			"wp_color_representation_surface_v1 already exists for this surface");
 		return;
 	}
-
-	struct wlr_color_representation_v1 *color_repr = calloc(1, sizeof(*color_repr));
-	if (!color_repr) {
-		wl_resource_post_no_memory(manager_resource);
-		return;
-	}
-
-	color_repr->manager = manager_from_resource(manager_resource);
-	color_repr->surface = surface;
-
-	if (!wlr_surface_synced_init(&color_repr->synced, surface,
-			&surface_synced_impl, &color_repr->pending, &color_repr->current)) {
-		free(color_repr);
-		wl_resource_post_no_memory(manager_resource);
-		return;
+	if (color_repr == NULL) {
+		color_repr = color_repr_create(surface);
+		if (color_repr == NULL) {
+			wl_resource_post_no_memory(manager_resource);
+			return;
+		}
 	}
 
 	uint32_t version = wl_resource_get_version(manager_resource);
 	color_repr->resource = wl_resource_create(client,
 		&wp_color_representation_surface_v1_interface, version, color_repr_id);
 	if (color_repr->resource == NULL) {
-		wlr_surface_synced_finish(&color_repr->synced);
-		free(color_repr);
 		wl_resource_post_no_memory(manager_resource);
 		return;
 	}
+	color_repr->manager = manager_from_resource(manager_resource);
 	wl_resource_set_implementation(color_repr->resource,
 		&color_repr_impl, color_repr, color_repr_handle_resource_destroy);
-
-	wlr_addon_init(&color_repr->addon, &surface->addons, NULL, &surface_addon_impl);
 }
 
 static const struct wp_color_representation_manager_v1_interface color_repr_manager_impl = {

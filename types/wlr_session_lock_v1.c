@@ -181,7 +181,7 @@ static void lock_surface_role_client_commit(struct wlr_surface *surface) {
 static void lock_surface_role_commit(struct wlr_surface *surface) {
 	struct wlr_session_lock_surface_v1 *lock_surface =
 		wlr_session_lock_surface_v1_try_from_wlr_surface(surface);
-	if (lock_surface == NULL) {
+	if (lock_surface == NULL || !wlr_surface_has_buffer(surface)) {
 		return;
 	}
 

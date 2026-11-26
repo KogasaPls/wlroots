@@ -319,6 +319,7 @@ struct wlr_xdg_surface {
 		struct wlr_surface_synced synced;
 
 		struct wl_listener role_resource_destroy;
+		struct wlr_box deferred_geometry;
 	} WLR_PRIVATE;
 };
 
