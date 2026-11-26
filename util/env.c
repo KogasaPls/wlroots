@@ -4,19 +4,25 @@
 #include "util/env.h"
 
 bool env_parse_bool(const char *option) {
+	return env_parse_bool_default(option, false);
+}
+
+bool env_parse_bool_default(const char *option, bool default_value) {
 	const char *env = getenv(option);
 	if (env) {
 		wlr_log(WLR_INFO, "Loading %s option: %s", option, env);
+	} else {
+		return default_value;
 	}
 
-	if (!env || strcmp(env, "0") == 0) {
+	if (strcmp(env, "0") == 0) {
 		return false;
 	} else if (strcmp(env, "1") == 0) {
 		return true;
 	}
 
 	wlr_log(WLR_ERROR, "Unknown %s option: %s", option, env);
-	return false;
+	return default_value;
 }
 
 size_t env_parse_switch(const char *option, const char **switches) {
