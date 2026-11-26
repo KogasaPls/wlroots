@@ -26,6 +26,19 @@ if features.get('vulkan-renderer')
 endif
 
 test(
+	'linux_drm_syncobj_v1',
+	executable(
+		'test-linux-drm-syncobj-v1',
+		'test_linux_drm_syncobj_v1.c',
+		protocols_client_header['linux-drm-syncobj-v1'],
+		protocols_client_header['single-pixel-buffer-v1'],
+		link_with: lib_wlr_internal,
+		dependencies: wlr_deps + [dependency('wayland-client', kwargs: wayland_kwargs)],
+		include_directories: wlr_inc,
+	),
+)
+
+test(
 	'scene',
 	executable(
 		'test-scene',
