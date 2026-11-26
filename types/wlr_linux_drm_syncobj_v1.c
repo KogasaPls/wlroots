@@ -262,6 +262,12 @@ static bool surface_commit_acquire_signalled(
 	return signalled;
 }
 
+bool linux_drm_syncobj_v1_has_surface_resource(struct wlr_surface *wlr_surface) {
+	struct wlr_linux_drm_syncobj_surface_v1 *surface =
+		surface_from_wlr_surface(wlr_surface);
+	return surface && surface->resource;
+}
+
 void linux_drm_syncobj_v1_discard_buffer(struct wlr_surface *surface,
 		struct wlr_surface_state *state) {
 	struct wlr_linux_drm_syncobj_surface_v1 *syncobj_surface =

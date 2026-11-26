@@ -758,6 +758,10 @@ static void surface_handle_commit(struct wl_client *client,
 		return;
 	}
 
+	// A buffer release during deferral setup may destroy the surface.
+	if (!commit_deferral_defer_for_implicit_fences(surface, client)) {
+		return;
+	}
 
 	struct wl_list children;
 	wl_list_init(&children);

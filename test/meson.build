@@ -12,6 +12,36 @@ test(
 	executable('test-box', 'test_box.c', dependencies: wlroots),
 )
 
+# The transaction test drives a real client connection over a socketpair in the
+# test process, so it links libwayland-client next to libwayland-server. They
+# ship together, so this is not a new build requirement in practice.
+test_commit_deferral_exe = executable(
+	'test-commit-deferral',
+	'test_commit_deferral.c',
+	protocols_client_header['presentation-time'],
+	protocols_client_header['viewporter'],
+	protocols_client_header['color-management-v1'],
+	protocols_client_header['color-representation-v1'],
+	protocols_client_header['xdg-shell'],
+	protocols_client_header['ext-session-lock-v1'],
+	link_with: lib_wlr_internal,
+	dependencies: wlr_deps + [dependency('wayland-client', kwargs: wayland_kwargs)],
+	include_directories: wlr_inc,
+	link_args: ['-Wl,--wrap=calloc'],
+)
+
+test(
+	'commit_deferral',
+	test_commit_deferral_exe,
+	env: {'WLR_COMMIT_FENCE_DEFERRAL': '1'},
+)
+
+test(
+	'commit_deferral_disabled',
+	test_commit_deferral_exe,
+	env: {'WLR_COMMIT_FENCE_DEFERRAL': '0'},
+)
+
 if features.get('vulkan-renderer')
 	test(
 		'vulkan_stage_buffer',
@@ -36,6 +66,7 @@ test(
 		dependencies: wlr_deps + [dependency('wayland-client', kwargs: wayland_kwargs)],
 		include_directories: wlr_inc,
 	),
+	env: {'WLR_COMMIT_FENCE_DEFERRAL': '1'},
 )
 
 test(
