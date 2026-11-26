@@ -354,6 +354,12 @@ static void surface_reconfigure(struct wlr_scene_surface *scene_surface) {
 			.damage = &surface->buffer_damage,
 		};
 		if (syncobj_surface_state != NULL) {
+			// This wait must stay. It is the whole synchronization story with
+			// WLR_COMMIT_FENCE_DEFERRAL=0, and the correctness backstop with
+			// deferral on, where the point is always already signalled by the
+			// time the state applies and the wait costs nothing. Do not
+			// "optimize" it away on the strength of the deferral: dropping it
+			// would leave the disabled path sampling unfinished GPU work.
 			options.wait_timeline = syncobj_surface_state->acquire_timeline;
 			options.wait_point = syncobj_surface_state->acquire_point;
 		}

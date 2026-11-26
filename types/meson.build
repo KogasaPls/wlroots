@@ -40,6 +40,7 @@ wlr_files += files(
 	'wlr_alpha_modifier_v1.c',
 	'wlr_color_management_v1.c',
 	'wlr_color_representation_v1.c',
+	'wlr_commit_deferral.c',
 	'wlr_compositor.c',
 	'wlr_content_type_v1.c',
 	'wlr_cursor.c',

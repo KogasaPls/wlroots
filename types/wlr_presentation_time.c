@@ -11,6 +11,9 @@
 
 struct wlr_presentation_surface_state {
 	struct wlr_presentation_feedback *feedback;
+	// Feedback of the update this one replaced, until the commit shows
+	// whether this one put new content on screen.
+	struct wlr_presentation_feedback *replaced;
 };
 
 struct wlr_presentation_surface {
@@ -78,19 +81,37 @@ static const struct wlr_addon_interface presentation_surface_addon_impl = {
 static void surface_synced_finish_state(void *_state) {
 	struct wlr_presentation_surface_state *state = _state;
 	wlr_presentation_feedback_destroy(state->feedback);
+	wlr_presentation_feedback_destroy(state->replaced);
 }
 
 static void surface_synced_move_state(void *_dst, void *_src) {
 	struct wlr_presentation_surface_state *dst = _dst, *src = _src;
-	surface_synced_finish_state(dst);
+	wlr_presentation_feedback_destroy(dst->replaced);
+	dst->replaced = dst->feedback;
 	dst->feedback = src->feedback;
 	src->feedback = NULL;
+}
+
+// An update whose buffer was discarded leaves the previous content on screen.
+// Its own feedback is discarded, and the feedback of that content stays
+// pending for the output that presents it.
+static void surface_synced_commit(struct wlr_surface_synced *synced) {
+	struct wlr_presentation_surface *p_surface = wl_container_of(synced, p_surface, synced);
+	struct wlr_presentation_surface_state *current = &p_surface->current;
+	if (synced->surface->current.committed & WLR_SURFACE_STATE_BUFFER_DISCARDED) {
+		wlr_presentation_feedback_destroy(current->feedback);
+		current->feedback = current->replaced;
+	} else {
+		wlr_presentation_feedback_destroy(current->replaced);
+	}
+	current->replaced = NULL;
 }
 
 static const struct wlr_surface_synced_impl surface_synced_impl = {
 	.state_size = sizeof(struct wlr_presentation_surface_state),
 	.finish_state = surface_synced_finish_state,
 	.move_state = surface_synced_move_state,
+	.commit = surface_synced_commit,
 };
 
 static void presentation_handle_feedback(struct wl_client *client,
