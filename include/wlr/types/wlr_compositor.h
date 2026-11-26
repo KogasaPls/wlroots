@@ -30,6 +30,9 @@ enum wlr_surface_state_field {
 	WLR_SURFACE_STATE_FRAME_CALLBACK_LIST = 1 << 7,
 	WLR_SURFACE_STATE_VIEWPORT = 1 << 8,
 	WLR_SURFACE_STATE_OFFSET = 1 << 9,
+	// This update refers to a discarded buffer. The previous buffer and
+	// its geometry remain on display until the next attachment.
+	WLR_SURFACE_STATE_BUFFER_DISCARDED = 1 << 10,
 };
 
 struct wlr_surface_state {
@@ -73,6 +76,7 @@ struct wlr_surface_state {
 
 	// Sync'ed object states, one per struct wlr_surface_synced
 	struct wl_array synced; // void *
+
 };
 
 struct wlr_surface_role {
@@ -266,8 +270,15 @@ struct wlr_surface {
 		struct wl_list synced; // wlr_surface_synced.link
 		size_t synced_len;
 
+		// Format of the last client attachment, including deferred or discarded buffers.
+		uint32_t submitted_buffer_format;
 		struct wl_resource *pending_buffer_resource;
 		struct wl_listener pending_buffer_resource_destroy;
+		size_t pending_blocked_children;
+		bool pending_synchronized, draining_cached, destroying;
+		bool needs_discarded_frame;
+		struct wl_event_source *discarded_frame_timer;
+		int discarded_width, discarded_height; // submitted surface-local size during fallback
 	} WLR_PRIVATE;
 };
 

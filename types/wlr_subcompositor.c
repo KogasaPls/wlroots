@@ -4,13 +4,14 @@
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include "types/wlr_region.h"
+#include "types/wlr_commit_deferral.h"
 #include "types/wlr_subcompositor.h"
 
 // Note: wl_subsurface becomes inert on parent surface destroy
 
 #define SUBCOMPOSITOR_VERSION 1
 
-static bool subsurface_is_synchronized(struct wlr_subsurface *subsurface) {
+bool subsurface_is_synchronized(struct wlr_subsurface *subsurface) {
 	while (subsurface != NULL) {
 		if (subsurface->synchronized) {
 			return true;
@@ -25,7 +26,14 @@ static bool subsurface_is_synchronized(struct wlr_subsurface *subsurface) {
 static const struct wl_subsurface_interface subsurface_implementation;
 
 static void subsurface_destroy(struct wlr_subsurface *subsurface) {
-	if (subsurface->has_cache) {
+	struct wl_list ready;
+	wl_list_init(&ready);
+	bool defer = commit_fence_deferral_enabled();
+	if (defer) {
+		surface_detach_subsurface_updates(subsurface, &ready);
+	}
+	struct wlr_surface *surface = subsurface->surface;
+	if (!defer && subsurface->has_cache) {
 		wlr_surface_unlock_cached(subsurface->surface, subsurface->cached_seq);
 	}
 
@@ -42,6 +50,10 @@ static void subsurface_destroy(struct wlr_subsurface *subsurface) {
 
 	wl_resource_set_user_data(subsurface->resource, NULL);
 	free(subsurface);
+	if (defer) {
+		surface_desynchronize_subtree(surface, &ready);
+		surface_dispatch_ready(&ready);
+	}
 }
 
 /**
@@ -172,7 +184,12 @@ static void subsurface_handle_set_desync(struct wl_client *client,
 	if (subsurface->synchronized) {
 		subsurface->synchronized = false;
 
-		if (!subsurface_is_synchronized(subsurface) &&
+		if (commit_fence_deferral_enabled()) {
+			struct wl_list ready;
+			wl_list_init(&ready);
+			surface_desynchronize_subtree(subsurface->surface, &ready);
+			surface_dispatch_ready(&ready);
+		} else if (!subsurface_is_synchronized(subsurface) &&
 				subsurface->has_cache) {
 			wlr_surface_unlock_cached(subsurface->surface,
 				subsurface->cached_seq);
@@ -265,6 +282,15 @@ static void subsurface_handle_surface_client_commit(
 		wl_container_of(listener, subsurface, surface_client_commit);
 	struct wlr_surface *surface = subsurface->surface;
 
+	if (commit_fence_deferral_enabled()) {
+		surface->pending_synchronized = subsurface_is_synchronized(subsurface);
+		if (surface->pending_synchronized && !subsurface->has_cache) {
+			subsurface->has_cache = true;
+			subsurface->cached_seq = surface->pending.seq;
+		}
+		return;
+	}
+
 	if (subsurface_is_synchronized(subsurface)) {
 		if (subsurface->has_cache) {
 			// We already lock a previous commit. The prevents any future
@@ -279,8 +305,14 @@ static void subsurface_handle_surface_client_commit(
 	}
 }
 
-void subsurface_handle_parent_commit(struct wlr_subsurface *subsurface) {
-	if (subsurface->synchronized && subsurface->has_cache) {
+void subsurface_handle_parent_commit(struct wlr_subsurface *subsurface, struct wl_list *ready) {
+	if (commit_fence_deferral_enabled()) {
+		struct wlr_surface *child = subsurface->surface;
+		surface_apply_claimed(subsurface, ready);
+		if (wlr_subsurface_try_from_wlr_surface(child) != subsurface) {
+			return;
+		}
+	} else if (subsurface->synchronized && subsurface->has_cache) {
 		wlr_surface_unlock_cached(subsurface->surface, subsurface->cached_seq);
 		subsurface->has_cache = false;
 	}
@@ -436,4 +468,97 @@ struct wlr_subcompositor *wlr_subcompositor_create(struct wl_display *display) {
 	wl_display_add_destroy_listener(display, &subcompositor->display_destroy);
 
 	return subcompositor;
+}
+
+static struct wlr_subsurface *surface_first_child(struct wlr_surface *surface) {
+	struct wl_list *lists[] = {
+		&surface->pending.subsurfaces_below,
+		&surface->pending.subsurfaces_above,
+	};
+	for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++) {
+		if (!wl_list_empty(lists[i])) {
+			struct wlr_subsurface *sub;
+			sub = wl_container_of(lists[i]->next, sub, pending.link);
+			return sub;
+		}
+	}
+	return NULL;
+}
+
+// The node after `sub` among its parent's children, or NULL if it was the last.
+// Reaching the head of the below list means crossing into the above list;
+// reaching the head of the above list means there is nothing left here.
+static struct wlr_subsurface *subsurface_next_sibling(
+		struct wlr_subsurface *sub) {
+	struct wl_list *below = &sub->parent->pending.subsurfaces_below;
+	struct wl_list *above = &sub->parent->pending.subsurfaces_above;
+	struct wl_list *next = sub->pending.link.next;
+
+	if (next != below && next != above) {
+		struct wlr_subsurface *out;
+		out = wl_container_of(next, out, pending.link);
+		return out;
+	}
+	if (next == below && !wl_list_empty(above)) {
+		struct wlr_subsurface *out;
+		out = wl_container_of(above->next, out, pending.link);
+		return out;
+	}
+	return NULL;
+}
+
+
+// No callbacks run during the walk. Record newly independent updates, then
+// dispatch them after all descendants have observed the new synchronization mode.
+void surface_desynchronize_subtree(struct wlr_surface *surface, struct wl_list *ready) {
+	struct wlr_surface *root = surface;
+	struct wlr_subsurface *root_sub = wlr_subsurface_try_from_wlr_surface(root);
+	if (root_sub != NULL && subsurface_is_synchronized(root_sub)) {
+		return;
+	}
+	for (;;) {
+		struct wlr_subsurface *sub = wlr_subsurface_try_from_wlr_surface(surface);
+		if (sub != NULL && !sub->synchronized) {
+			sub->has_cache = false;
+			struct wlr_surface_state *state;
+			wl_list_for_each(state, &surface->cached, cached_state_link) {
+				struct surface_cache_entry *entry = surface_cache_entry(state);
+				if (!entry->synchronized) {
+					continue;
+				}
+				if (entry->claimed) {
+					if (!sub->has_cache) {
+						sub->cached_seq = state->seq;
+						sub->has_cache = true;
+					}
+				} else {
+					entry->synchronized = false;
+					commit_deferral_count_cached(surface, state);
+					if (!state->cached_state_locks && !entry->blocked_children) {
+						wl_list_remove(&entry->ready_link);
+						wl_list_insert(ready->prev, &entry->ready_link);
+					}
+				}
+			}
+		}
+		struct wlr_subsurface *child = sub == NULL || !sub->synchronized ?
+			surface_first_child(surface) : NULL;
+		if (child != NULL) {
+			surface = child->surface;
+			continue;
+		}
+		while (surface != root) {
+			sub = wlr_subsurface_try_from_wlr_surface(surface);
+			struct wlr_subsurface *sibling = subsurface_next_sibling(sub);
+			if (sibling != NULL) {
+				surface = sibling->surface;
+				break;
+			}
+			surface = sub->parent;
+		}
+		if (surface == root) {
+			commit_deferral_enforce_cached_counts(root, wl_resource_get_client(root->resource));
+			return;
+		}
+	}
 }

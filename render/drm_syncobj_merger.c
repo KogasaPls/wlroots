@@ -57,25 +57,27 @@ struct wlr_drm_syncobj_merger *wlr_drm_syncobj_merger_ref(
 	return merger;
 }
 
-void wlr_drm_syncobj_merger_unref(struct wlr_drm_syncobj_merger *merger) {
+bool wlr_drm_syncobj_merger_unref(struct wlr_drm_syncobj_merger *merger) {
 	if (merger == NULL) {
-		return;
+		return true;
 	}
 	assert(merger->n_ref > 0);
 	merger->n_ref--;
 	if (merger->n_ref > 0) {
-		return;
+		return true;
 	}
 
+	bool ok;
 	if (merger->sync_fd != -1) {
-		wlr_drm_syncobj_timeline_import_sync_file(merger->dst_timeline,
+		ok = wlr_drm_syncobj_timeline_import_sync_file(merger->dst_timeline,
 			merger->dst_point, merger->sync_fd);
 		close(merger->sync_fd);
 	} else {
-		wlr_drm_syncobj_timeline_signal(merger->dst_timeline, merger->dst_point);
+		ok = wlr_drm_syncobj_timeline_signal(merger->dst_timeline, merger->dst_point);
 	}
 	wlr_drm_syncobj_timeline_unref(merger->dst_timeline);
 	free(merger);
+	return ok;
 }
 
 static bool merger_add_exportable(struct wlr_drm_syncobj_merger *merger,
