@@ -76,17 +76,6 @@ static const struct wp_linux_drm_syncobj_timeline_v1_interface timeline_impl = {
 	.destroy = timeline_handle_destroy,
 };
 
-static void surface_destroy(struct wlr_linux_drm_syncobj_surface_v1 *surface) {
-	if (surface == NULL) {
-		return;
-	}
-	wl_list_remove(&surface->client_commit.link);
-	wlr_addon_finish(&surface->addon);
-	wlr_surface_synced_finish(&surface->synced);
-	wl_resource_set_user_data(surface->resource, NULL);
-	free(surface);
-}
-
 static void surface_handle_destroy(struct wl_client *client,
 		struct wl_resource *resource) {
 	wl_resource_destroy(resource);
@@ -140,29 +129,43 @@ static const struct wp_linux_drm_syncobj_surface_v1_interface surface_impl = {
 	.set_release_point = surface_handle_set_release_point,
 };
 
-static void surface_handle_resource_destroy(struct wl_resource *resource) {
-	struct wlr_linux_drm_syncobj_surface_v1 *surface =
-		surface_from_resource(resource);
-	surface_destroy(surface);
-}
-
-static void surface_addon_handle_surface_destroy(struct wlr_addon *addon) {
-	struct wlr_linux_drm_syncobj_surface_v1 *surface =
-		wl_container_of(addon, surface, addon);
-	surface_destroy(surface);
-}
-
-static const struct wlr_addon_interface surface_addon_impl = {
-	.name = "wp_linux_drm_syncobj_surface_v1",
-	.destroy = surface_addon_handle_surface_destroy,
-};
-
 static void surface_synced_finish_state(void *_state) {
 	struct wlr_linux_drm_syncobj_surface_v1_state *state = _state;
 	wlr_drm_syncobj_timeline_unref(state->acquire_timeline);
 	wlr_drm_syncobj_timeline_unref(state->release_timeline);
 	wlr_drm_syncobj_merger_unref(state->release_merger);
 }
+
+static void surface_handle_resource_destroy(struct wl_resource *resource) {
+	struct wlr_linux_drm_syncobj_surface_v1 *surface =
+		surface_from_resource(resource);
+	if (surface == NULL) {
+		return;
+	}
+
+	// Only uncommitted points belong to the destroyed protocol object.
+	// Cached and current points stay with the wl_surface buffer they describe.
+	surface->resource = NULL;
+	surface_synced_finish_state(&surface->pending);
+	surface->pending = (struct wlr_linux_drm_syncobj_surface_v1_state){0};
+}
+
+static void surface_addon_handle_surface_destroy(struct wlr_addon *addon) {
+	struct wlr_linux_drm_syncobj_surface_v1 *surface =
+		wl_container_of(addon, surface, addon);
+	wl_list_remove(&surface->client_commit.link);
+	wlr_addon_finish(&surface->addon);
+	wlr_surface_synced_finish(&surface->synced);
+	if (surface->resource != NULL) {
+		wl_resource_set_user_data(surface->resource, NULL);
+	}
+	free(surface);
+}
+
+static const struct wlr_addon_interface surface_addon_impl = {
+	.name = "wp_linux_drm_syncobj_surface_v1",
+	.destroy = surface_addon_handle_surface_destroy,
+};
 
 static void surface_synced_move_state(void *_dst, void *_src) {
 	struct wlr_linux_drm_syncobj_surface_v1_state *dst = _dst, *src = _src;
@@ -175,26 +178,10 @@ static void surface_synced_move_state(void *_dst, void *_src) {
 	*src = (struct wlr_linux_drm_syncobj_surface_v1_state){0};
 }
 
-static void surface_synced_commit(struct wlr_surface_synced *synced) {
-	struct wlr_linux_drm_syncobj_surface_v1 *surface = wl_container_of(synced, surface, synced);
-
-	if (!surface->current.committed) {
-		return;
-	}
-
-	if (surface->current.release_timeline != NULL) {
-		surface->current.release_merger = wlr_drm_syncobj_merger_create(
-			surface->current.release_timeline, surface->current.release_point);
-	}
-	surface->current.committed = false;
-}
-
-
 static const struct wlr_surface_synced_impl surface_synced_impl = {
 	.state_size = sizeof(struct wlr_linux_drm_syncobj_surface_v1_state),
 	.finish_state = surface_synced_finish_state,
 	.move_state = surface_synced_move_state,
-	.commit = surface_synced_commit,
 };
 
 static void manager_handle_destroy(struct wl_client *client,
@@ -274,6 +261,14 @@ static void surface_handle_client_commit(struct wl_listener *listener,
 	struct wlr_linux_drm_syncobj_surface_v1 *surface =
 		wl_container_of(listener, surface, client_commit);
 
+	surface->pending.committed =
+		surface->surface->pending.committed & WLR_SURFACE_STATE_BUFFER;
+	if (surface->resource == NULL) {
+		// An implicit attachment replaces the current buffer's explicit
+		// points when it applies. Bufferless commits keep those points.
+		return;
+	}
+
 	if (surface->pending.acquire_timeline != NULL &&
 			surface->surface->pending.buffer == NULL) {
 		wlr_surface_reject_pending(surface->surface, surface->resource,
@@ -314,8 +309,17 @@ static void surface_handle_client_commit(struct wl_listener *listener,
 		return;
 	}
 
-	surface->pending.committed =
-		surface->surface->pending.committed & WLR_SURFACE_STATE_BUFFER;
+	// The release belongs to this submission even if another constraint
+	// keeps it cached until the wl_surface is destroyed.
+	if (surface->pending.release_timeline != NULL) {
+		surface->pending.release_merger = wlr_drm_syncobj_merger_create(
+			surface->pending.release_timeline, surface->pending.release_point);
+		if (surface->pending.release_merger == NULL) {
+			wl_resource_post_no_memory(surface->resource);
+			surface->surface->pending_rejected = true;
+			return;
+		}
+	}
 
 	if (surface->pending.acquire_timeline != NULL && !lock_surface_commit(
 			surface, surface->pending.acquire_timeline, surface->pending.acquire_point)) {
@@ -324,52 +328,50 @@ static void surface_handle_client_commit(struct wl_listener *listener,
 	}
 }
 
+static struct wlr_linux_drm_syncobj_surface_v1 *surface_create(
+		struct wlr_surface *wlr_surface) {
+	struct wlr_linux_drm_syncobj_surface_v1 *surface = calloc(1, sizeof(*surface));
+	if (surface == NULL) {
+		return NULL;
+	}
+	if (!wlr_surface_synced_init(&surface->synced, wlr_surface,
+			&surface_synced_impl, &surface->pending, &surface->current)) {
+		free(surface);
+		return NULL;
+	}
+	surface->surface = wlr_surface;
+	surface->client_commit.notify = surface_handle_client_commit;
+	wl_signal_add(&wlr_surface->events.client_commit, &surface->client_commit);
+	wlr_addon_init(&surface->addon, &wlr_surface->addons, NULL, &surface_addon_impl);
+	return surface;
+}
+
 static void manager_handle_get_surface(struct wl_client *client,
 		struct wl_resource *resource, uint32_t id,
 		struct wl_resource *surface_resource) {
 	struct wlr_surface *wlr_surface = wlr_surface_from_resource(surface_resource);
-
-	if (surface_from_wlr_surface(wlr_surface) != NULL) {
+	struct wlr_linux_drm_syncobj_surface_v1 *surface = surface_from_wlr_surface(wlr_surface);
+	if (surface != NULL && surface->resource != NULL) {
 		wl_resource_post_error(resource,
 			WP_LINUX_DRM_SYNCOBJ_MANAGER_V1_ERROR_SURFACE_EXISTS,
 			"wp_linux_drm_syncobj_surface_v1 already created for this surface");
 		return;
 	}
-
-	struct wlr_linux_drm_syncobj_surface_v1 *surface = calloc(1, sizeof(*surface));
 	if (surface == NULL) {
+		surface = surface_create(wlr_surface);
+		if (surface == NULL) {
+			wl_resource_post_no_memory(resource);
+			return;
+		}
+	}
+	surface->resource = wl_resource_create(client,
+		&wp_linux_drm_syncobj_surface_v1_interface, wl_resource_get_version(resource), id);
+	if (surface->resource == NULL) {
 		wl_resource_post_no_memory(resource);
 		return;
 	}
-
-	if (!wlr_surface_synced_init(&surface->synced, wlr_surface,
-			&surface_synced_impl, &surface->pending, &surface->current)) {
-		goto error_surface;
-	}
-
-	uint32_t version = wl_resource_get_version(resource);
-	surface->resource = wl_resource_create(client,
-		&wp_linux_drm_syncobj_surface_v1_interface, version, id);
-	if (surface->resource == NULL) {
-		goto error_surface_synced;
-	}
 	wl_resource_set_implementation(surface->resource,
 		&surface_impl, surface, surface_handle_resource_destroy);
-
-	surface->surface = wlr_surface;
-
-	surface->client_commit.notify = surface_handle_client_commit;
-	wl_signal_add(&wlr_surface->events.client_commit, &surface->client_commit);
-
-	wlr_addon_init(&surface->addon, &wlr_surface->addons, NULL, &surface_addon_impl);
-
-	return;
-
-error_surface_synced:
-	wlr_surface_synced_finish(&surface->synced);
-error_surface:
-	free(surface);
-	wl_resource_post_no_memory(resource);
 }
 
 static void manager_handle_import_timeline(struct wl_client *client,
@@ -492,7 +494,8 @@ struct wlr_linux_drm_syncobj_surface_v1_state *
 wlr_linux_drm_syncobj_v1_get_surface_state(struct wlr_surface *wlr_surface) {
 	struct wlr_linux_drm_syncobj_surface_v1 *surface =
 		surface_from_wlr_surface(wlr_surface);
-	if (surface == NULL) {
+	if (surface == NULL || (surface->resource == NULL &&
+			surface->current.acquire_timeline == NULL)) {
 		return NULL;
 	}
 	return &surface->current;

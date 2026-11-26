@@ -47,6 +47,10 @@ struct wlr_linux_drm_syncobj_manager_v1 {
 struct wlr_linux_drm_syncobj_manager_v1 *wlr_linux_drm_syncobj_manager_v1_create(
 	struct wl_display *display, uint32_t version, int drm_fd);
 
+/**
+ * Get the current buffer's sync state. Committed points remain available
+ * after the client destroys its per-surface syncobj protocol object.
+ */
 struct wlr_linux_drm_syncobj_surface_v1_state *wlr_linux_drm_syncobj_v1_get_surface_state(
 	struct wlr_surface *surface);
 

@@ -1,0 +1,198 @@
+#include <assert.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <wayland-client.h>
+#include <wayland-server-core.h>
+#include <xf86drm.h>
+#include <wlr/render/drm_syncobj.h>
+#include <wlr/types/wlr_compositor.h>
+#include <wlr/types/wlr_linux_drm_syncobj_v1.h>
+#include <wlr/types/wlr_single_pixel_buffer_v1.h>
+#include "linux-drm-syncobj-v1-client-protocol.h"
+#include "single-pixel-buffer-v1-client-protocol.h"
+
+struct fixture {
+	struct wl_display *server, *conn;
+	struct wl_event_loop *loop;
+	struct wl_client *client;
+	struct wl_compositor *compositor;
+	struct wp_linux_drm_syncobj_manager_v1 *syncobj;
+	struct wp_single_pixel_buffer_manager_v1 *pixel_manager;
+};
+
+static void handle_global(void *data, struct wl_registry *registry, uint32_t name,
+		const char *interface, uint32_t version) {
+	struct fixture *ctx = data;
+	if (strcmp(interface, wl_compositor_interface.name) == 0) {
+		ctx->compositor = wl_registry_bind(registry, name, &wl_compositor_interface, 1);
+	} else if (strcmp(interface, wp_linux_drm_syncobj_manager_v1_interface.name) == 0) {
+		ctx->syncobj = wl_registry_bind(registry, name,
+			&wp_linux_drm_syncobj_manager_v1_interface, 1);
+	} else if (strcmp(interface, wp_single_pixel_buffer_manager_v1_interface.name) == 0) {
+		ctx->pixel_manager = wl_registry_bind(registry, name,
+			&wp_single_pixel_buffer_manager_v1_interface, 1);
+	}
+}
+
+static void handle_global_remove(void *data, struct wl_registry *registry, uint32_t name) {
+}
+
+static const struct wl_registry_listener registry_listener = {
+	.global = handle_global,
+	.global_remove = handle_global_remove,
+};
+
+static void handle_sync(void *data, struct wl_callback *callback, uint32_t serial) {
+	*(bool *)data = true;
+	wl_callback_destroy(callback);
+}
+
+static const struct wl_callback_listener sync_listener = { .done = handle_sync };
+
+static void dispatch(struct fixture *ctx) {
+	bool done = false;
+	struct wl_callback *callback = wl_display_sync(ctx->conn);
+	wl_callback_add_listener(callback, &sync_listener, &done);
+	assert(wl_display_flush(ctx->conn) >= 0);
+	assert(wl_event_loop_dispatch(ctx->loop, 0) == 0);
+	wl_display_flush_clients(ctx->server);
+	while (!done) {
+		assert(wl_display_dispatch(ctx->conn) >= 0);
+	}
+}
+
+static struct wlr_surface *server_side_surface(struct fixture *ctx, struct wl_surface *surface) {
+	uint32_t id = wl_proxy_get_id((struct wl_proxy *)surface);
+	return wlr_surface_from_resource(wl_client_get_object(ctx->client, id));
+}
+
+static void check_timeline_point(struct wlr_drm_syncobj_timeline *timeline,
+		uint64_t point, bool expected) {
+	bool signaled;
+	assert(wlr_drm_syncobj_timeline_check(timeline, point,
+		DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &signaled));
+	assert(signaled == expected);
+}
+
+int main(void) {
+#ifdef NDEBUG
+	fputs("NDEBUG must be disabled for tests\n", stderr);
+	return 1;
+#endif
+	int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		puts("No DRM render node");
+		return 77;
+	}
+	struct fixture ctx = { .server = wl_display_create() };
+	assert(ctx.server);
+	ctx.loop = wl_display_get_event_loop(ctx.server);
+	if (!wlr_linux_drm_syncobj_manager_v1_create(ctx.server, 1, fd)) {
+		puts("DRM syncobj eventfd unavailable");
+		wl_display_destroy(ctx.server);
+		close(fd);
+		return 77;
+	}
+	assert(wlr_compositor_create(ctx.server, 1, NULL));
+	assert(wlr_single_pixel_buffer_manager_v1_create(ctx.server));
+	int pair[2];
+	assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+	ctx.client = wl_client_create(ctx.server, pair[0]);
+	ctx.conn = wl_display_connect_to_fd(pair[1]);
+	assert(ctx.client && ctx.conn);
+	struct wl_registry *registry = wl_display_get_registry(ctx.conn);
+	wl_registry_add_listener(registry, &registry_listener, &ctx);
+	dispatch(&ctx);
+	assert(ctx.compositor && ctx.syncobj && ctx.pixel_manager);
+
+	struct wlr_drm_syncobj_timeline *timeline = wlr_drm_syncobj_timeline_create(fd);
+	assert(timeline);
+	int syncobj_fd = wlr_drm_syncobj_timeline_export(timeline);
+	assert(syncobj_fd >= 0);
+	struct wp_linux_drm_syncobj_timeline_v1 *points =
+		wp_linux_drm_syncobj_manager_v1_import_timeline(ctx.syncobj, syncobj_fd);
+	close(syncobj_fd);
+
+	struct wl_surface *surface = wl_compositor_create_surface(ctx.compositor);
+	struct wl_buffer *buffer = wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(
+		ctx.pixel_manager, UINT32_MAX, 0, 0, UINT32_MAX);
+	struct wp_linux_drm_syncobj_surface_v1 *sync =
+		wp_linux_drm_syncobj_manager_v1_get_surface(ctx.syncobj, surface);
+	wp_linux_drm_syncobj_surface_v1_set_acquire_point(sync, points, 0, 1);
+	wp_linux_drm_syncobj_surface_v1_set_release_point(sync, points, 0, 2);
+	wl_surface_attach(surface, buffer, 0, 0);
+	wl_surface_commit(surface);
+	// These points have not been committed and must not survive rebinding.
+	wp_linux_drm_syncobj_surface_v1_set_acquire_point(sync, points, 0, 3);
+	wp_linux_drm_syncobj_surface_v1_set_release_point(sync, points, 0, 4);
+	wp_linux_drm_syncobj_surface_v1_destroy(sync);
+	sync = wp_linux_drm_syncobj_manager_v1_get_surface(ctx.syncobj, surface);
+	wl_surface_commit(surface);
+	dispatch(&ctx);
+	struct wlr_surface *server_surface = server_side_surface(&ctx, surface);
+	assert(server_surface->current.buffer_width == 0);
+	check_timeline_point(timeline, 2, false);
+
+	assert(wlr_drm_syncobj_timeline_signal(timeline, 1));
+	dispatch(&ctx);
+	assert(server_surface->current.buffer_width == 1);
+	struct wlr_linux_drm_syncobj_surface_v1_state *current =
+		wlr_linux_drm_syncobj_v1_get_surface_state(server_surface);
+	assert(current && current->acquire_timeline && current->acquire_point == 1);
+	wp_linux_drm_syncobj_surface_v1_destroy(sync);
+	dispatch(&ctx);
+	check_timeline_point(timeline, 2, false);
+
+	// The previous buffer stays in use until replaced by an implicit commit.
+	wl_surface_attach(surface, buffer, 0, 0);
+	wl_surface_commit(surface);
+	dispatch(&ctx);
+	assert(!wlr_linux_drm_syncobj_v1_get_surface_state(server_surface));
+	check_timeline_point(timeline, 2, true);
+	check_timeline_point(timeline, 4, false);
+
+	// Destroy the surface itself while an explicitly synced frame is waiting.
+	sync = wp_linux_drm_syncobj_manager_v1_get_surface(ctx.syncobj, surface);
+	wp_linux_drm_syncobj_surface_v1_set_acquire_point(sync, points, 0, 5);
+	wp_linux_drm_syncobj_surface_v1_set_release_point(sync, points, 0, 6);
+	wl_surface_attach(surface, buffer, 0, 0);
+	wl_surface_commit(surface);
+	wp_linux_drm_syncobj_surface_v1_destroy(sync);
+	wl_surface_destroy(surface);
+	dispatch(&ctx);
+	check_timeline_point(timeline, 6, true);
+
+	// An already-ready acquire may still be queued behind a compositor lock.
+	surface = wl_compositor_create_surface(ctx.compositor);
+	dispatch(&ctx);
+	server_surface = server_side_surface(&ctx, surface);
+	wlr_surface_lock_pending(server_surface);
+	sync = wp_linux_drm_syncobj_manager_v1_get_surface(ctx.syncobj, surface);
+	assert(wlr_drm_syncobj_timeline_signal(timeline, 7));
+	wp_linux_drm_syncobj_surface_v1_set_acquire_point(sync, points, 0, 7);
+	wp_linux_drm_syncobj_surface_v1_set_release_point(sync, points, 0, 8);
+	wl_surface_attach(surface, buffer, 0, 0);
+	wl_surface_commit(surface);
+	wp_linux_drm_syncobj_surface_v1_destroy(sync);
+	wp_linux_drm_syncobj_timeline_v1_destroy(points);
+	dispatch(&ctx);
+	check_timeline_point(timeline, 8, false);
+	wl_surface_destroy(surface);
+	dispatch(&ctx);
+	check_timeline_point(timeline, 8, true);
+	wl_buffer_destroy(buffer);
+	wp_single_pixel_buffer_manager_v1_destroy(ctx.pixel_manager);
+	wp_linux_drm_syncobj_manager_v1_destroy(ctx.syncobj);
+	dispatch(&ctx);
+	wlr_drm_syncobj_timeline_unref(timeline);
+	close(fd);
+	wl_registry_destroy(registry);
+	wl_compositor_destroy(ctx.compositor);
+	wl_display_disconnect(ctx.conn);
+	wl_display_destroy_clients(ctx.server);
+	wl_display_destroy(ctx.server);
+	return 0;
+}
