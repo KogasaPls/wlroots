@@ -31,13 +31,12 @@ struct wlr_color_management_surface_v1_state {
 
 struct wlr_color_management_surface_v1 {
 	struct wl_resource *resource;
-	struct wlr_surface *surface;
 	struct wlr_color_manager_v1 *manager;
 
 	struct wlr_addon addon;
 	struct wlr_surface_synced synced;
 
-	struct wlr_color_management_surface_v1_state current, pending;
+	struct wlr_color_management_surface_v1_state current, submitted, pending;
 };
 
 struct wlr_color_management_surface_feedback_v1 {
@@ -309,23 +308,26 @@ static void cm_output_handle_resource_destroy(struct wl_resource *resource) {
 	cm_output_destroy(cm_output);
 }
 
-static void cm_surface_destroy(struct wlr_color_management_surface_v1 *cm_surface) {
-	if (cm_surface == NULL) {
-		return;
+static void cm_surface_synced_commit(struct wlr_surface_synced *synced) {
+	struct wlr_color_management_surface_v1 *cm_surface = wl_container_of(synced, cm_surface, synced);
+	if (!(synced->surface->current.committed & WLR_SURFACE_STATE_BUFFER_DISCARDED)) {
+		cm_surface->current = cm_surface->submitted;
 	}
-	wl_resource_set_user_data(cm_surface->resource, NULL); // make inert
-	wlr_surface_synced_finish(&cm_surface->synced);
-	wlr_addon_finish(&cm_surface->addon);
-	free(cm_surface);
 }
 
 static const struct wlr_surface_synced_impl cm_surface_synced_impl = {
+	.commit = cm_surface_synced_commit,
 	.state_size = sizeof(struct wlr_color_management_surface_v1_state),
 };
 
 static void cm_surface_handle_addon_destroy(struct wlr_addon *addon) {
 	struct wlr_color_management_surface_v1 *cm_surface = wl_container_of(addon, cm_surface, addon);
-	cm_surface_destroy(cm_surface);
+	if (cm_surface->resource != NULL) {
+		wl_resource_set_user_data(cm_surface->resource, NULL);
+	}
+	wlr_surface_synced_finish(&cm_surface->synced);
+	wlr_addon_finish(&cm_surface->addon);
+	free(cm_surface);
 }
 
 static const struct wlr_addon_interface cm_surface_addon_impl = {
@@ -399,7 +401,10 @@ static const struct wp_color_management_surface_v1_interface cm_surface_impl = {
 
 static void cm_surface_handle_resource_destroy(struct wl_resource *resource) {
 	struct wlr_color_management_surface_v1 *cm_surface = cm_surface_from_resource(resource);
-	cm_surface_destroy(cm_surface);
+	if (cm_surface != NULL) {
+		cm_surface->resource = NULL;
+		cm_surface->pending.has_image_desc_data = false;
+	}
 }
 
 static const struct wp_color_management_surface_feedback_v1_interface surface_feedback_impl;
@@ -772,30 +777,37 @@ static struct wlr_color_management_surface_v1 *cm_surface_from_surface(struct wl
 	return cm_surface;
 }
 
+static struct wlr_color_management_surface_v1 *cm_surface_create(struct wlr_surface *surface) {
+	struct wlr_color_management_surface_v1 *cm_surface = calloc(1, sizeof(*cm_surface));
+	if (cm_surface == NULL) {
+		return NULL;
+	}
+	if (!wlr_surface_synced_init(&cm_surface->synced, surface, &cm_surface_synced_impl,
+			&cm_surface->pending, &cm_surface->submitted)) {
+		free(cm_surface);
+		return NULL;
+	}
+	wlr_addon_init(&cm_surface->addon, &surface->addons, NULL, &cm_surface_addon_impl);
+	return cm_surface;
+}
+
 static void manager_handle_get_surface(struct wl_client *client,
 		struct wl_resource *manager_resource, uint32_t id,
 		struct wl_resource *surface_resource) {
-	struct wlr_color_manager_v1 *manager = manager_from_resource(manager_resource);
 	struct wlr_surface *surface = wlr_surface_from_resource(surface_resource);
-
-	if (cm_surface_from_surface(surface) != NULL) {
+	struct wlr_color_management_surface_v1 *cm_surface = cm_surface_from_surface(surface);
+	if (cm_surface != NULL && cm_surface->resource != NULL) {
 		wl_resource_post_error(manager_resource,
 			WP_COLOR_MANAGER_V1_ERROR_SURFACE_EXISTS,
 			"wp_color_management_surface_v1 already constructed for this surface");
 		return;
 	}
-
-	struct wlr_color_management_surface_v1 *cm_surface = calloc(1, sizeof(*cm_surface));
 	if (cm_surface == NULL) {
-		wl_client_post_no_memory(client);
-		return;
-	}
-
-	if (!wlr_surface_synced_init(&cm_surface->synced, surface, &cm_surface_synced_impl,
-			&cm_surface->pending, &cm_surface->current)) {
-		wl_client_post_no_memory(client);
-		free(cm_surface);
-		return;
+		cm_surface = cm_surface_create(surface);
+		if (cm_surface == NULL) {
+			wl_client_post_no_memory(client);
+			return;
+		}
 	}
 
 	uint32_t version = wl_resource_get_version(manager_resource);
@@ -803,16 +815,11 @@ static void manager_handle_get_surface(struct wl_client *client,
 		&wp_color_management_surface_v1_interface, version, id);
 	if (!cm_surface->resource) {
 		wl_client_post_no_memory(client);
-		wlr_surface_synced_finish(&cm_surface->synced);
-		free(cm_surface);
 		return;
 	}
-	wl_resource_set_implementation(cm_surface->resource, &cm_surface_impl, cm_surface, cm_surface_handle_resource_destroy);
-
-	cm_surface->manager = manager;
-	cm_surface->surface = surface;
-
-	wlr_addon_init(&cm_surface->addon, &surface->addons, NULL, &cm_surface_addon_impl);
+	cm_surface->manager = manager_from_resource(manager_resource);
+	wl_resource_set_implementation(cm_surface->resource,
+		&cm_surface_impl, cm_surface, cm_surface_handle_resource_destroy);
 }
 
 static void manager_handle_get_surface_feedback(struct wl_client *client,

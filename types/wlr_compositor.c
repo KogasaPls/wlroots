@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <drm_fourcc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <wayland-server-core.h>
@@ -11,6 +12,7 @@
 #include <wlr/util/region.h>
 #include <wlr/util/transform.h>
 #include "types/wlr_buffer.h"
+#include "types/wlr_commit_deferral.h"
 #include "types/wlr_region.h"
 #include "types/wlr_subcompositor.h"
 #include "util/array.h"
@@ -18,6 +20,7 @@
 
 #define COMPOSITOR_VERSION 6
 #define CALLBACK_VERSION 1
+#define DISCARDED_FRAME_RETRY_MSEC 100
 
 static int min(int fst, int snd) {
 	if (fst < snd) {
@@ -199,9 +202,11 @@ static void surface_finalize_pending(struct wlr_surface *surface) {
 		}
 
 		if (pending->buffer != NULL) {
+			surface->submitted_buffer_format = buffer_get_drm_format(pending->buffer);
 			pending->buffer_width = pending->buffer->width;
 			pending->buffer_height = pending->buffer->height;
 		} else {
+			surface->submitted_buffer_format = DRM_FORMAT_INVALID;
 			pending->buffer_width = pending->buffer_height = 0;
 		}
 	}
@@ -315,15 +320,52 @@ static void surface_synced_move_state(struct wlr_surface_synced *synced,
 	}
 }
 
+// Convert the submitted update to the state that can actually be displayed.
+static bool surface_state_keep_previous_buffer(struct wlr_surface_state *current,
+		struct wlr_surface_state *next) {
+	const uint32_t geometry = WLR_SURFACE_STATE_SCALE |
+		WLR_SURFACE_STATE_TRANSFORM | WLR_SURFACE_STATE_VIEWPORT;
+	if (current->committed & WLR_SURFACE_STATE_BUFFER_DISCARDED) {
+		if (next->committed & WLR_SURFACE_STATE_BUFFER) {
+			// A bufferless update during the fallback may have changed these
+			// fields. The replacement's snapshot includes all such changes.
+			next->committed |= geometry;
+			if (next->buffer != NULL) {
+				next->committed |= WLR_SURFACE_STATE_BUFFER_DAMAGE;
+				pixman_region32_union_rect(&next->buffer_damage,
+					&next->buffer_damage, 0, 0, next->buffer_width, next->buffer_height);
+			}
+		} else {
+			next->committed |= WLR_SURFACE_STATE_BUFFER_DISCARDED;
+		}
+	}
+	if (!(next->committed & WLR_SURFACE_STATE_BUFFER_DISCARDED)) {
+		return false;
+	}
+
+	// Damage refers to discarded pixels. Cursor hotspots and drag icons still
+	// consume the relative offset on this commit.
+	next->committed &= ~(geometry | WLR_SURFACE_STATE_SURFACE_DAMAGE |
+		WLR_SURFACE_STATE_BUFFER_DAMAGE);
+	pixman_region32_clear(&next->surface_damage);
+	pixman_region32_clear(&next->buffer_damage);
+	return true;
+}
+
 /**
  * Overwrite state with a copy of the next state, then clear the next state.
  */
 static void surface_state_move(struct wlr_surface_state *state,
 		struct wlr_surface_state *next, struct wlr_surface *surface) {
-	state->width = next->width;
-	state->height = next->height;
-	state->buffer_width = next->buffer_width;
-	state->buffer_height = next->buffer_height;
+	if (state == &surface->current && surface_state_keep_previous_buffer(state, next)) {
+		surface->discarded_width = next->width;
+		surface->discarded_height = next->height;
+	} else {
+		state->width = next->width;
+		state->height = next->height;
+		state->buffer_width = next->buffer_width;
+		state->buffer_height = next->buffer_height;
+	}
 
 	if (next->committed & WLR_SURFACE_STATE_SCALE) {
 		state->scale = next->scale;
@@ -369,7 +411,7 @@ static void surface_state_move(struct wlr_surface_state *state,
 		state->viewport = next->viewport;
 	}
 	if (next->committed & WLR_SURFACE_STATE_FRAME_CALLBACK_LIST) {
-		wl_list_insert_list(&state->frame_callback_list,
+		wl_list_insert_list(state->frame_callback_list.prev,
 			&next->frame_callback_list);
 		wl_list_init(&next->frame_callback_list);
 	}
@@ -457,6 +499,13 @@ static void surface_update_opaque_region(struct wlr_surface *surface) {
 		return;
 	}
 
+	if (surface->current.committed & WLR_SURFACE_STATE_BUFFER_DISCARDED) {
+		// The client's opaque region describes its submitted content. Only
+		// the buffer format can guarantee opacity for the retained pixels.
+		pixman_region32_clear(&surface->opaque_region);
+		return;
+	}
+
 	pixman_region32_intersect_rect(&surface->opaque_region,
 		&surface->current.opaque,
 		0, 0, surface->current.width, surface->current.height);
@@ -472,12 +521,68 @@ static bool surface_state_init(struct wlr_surface_state *state,
 	struct wlr_surface *surface);
 static void surface_state_finish(struct wlr_surface_state *state);
 
-static void surface_cache_pending(struct wlr_surface *surface) {
-	struct wlr_surface_state *cached = calloc(1, sizeof(*cached));
-	if (!cached) {
+static bool state_constrained(struct wlr_surface_state *state) {
+	struct surface_cache_entry *entry = surface_cache_entry(state);
+	return state->cached_state_locks != 0 || entry->blocked_children != 0 || entry->failed;
+}
+
+// An update depends on the newest unclaimed synchronized update of each
+// direct child and all its predecessors. Earlier claimed updates already
+// belong to an earlier update in this same parent's FIFO.
+static void claim_child_updates(struct wlr_surface *parent, struct wlr_subsurface *sub,
+		struct wl_list *children) {
+	struct wl_list *cached = &sub->surface->cached;
+	if (wl_list_empty(cached)) {
+		return;
+	}
+	struct wlr_surface_state *state = wl_container_of(cached->prev, state, cached_state_link);
+	if (!surface_cache_entry(state)->synchronized || surface_cache_entry(state)->claimed) {
+		return;
+	}
+	wl_list_for_each_reverse(state, cached, cached_state_link) {
+		struct surface_cache_entry *child = surface_cache_entry(state);
+		if (child->claimed) {
+			break;
+		}
+		child->claimed = true;
+		child->parent_seq = parent->pending.seq;
+		wl_list_insert(children, &child->parent_link);
+		if (state_constrained(state)) {
+			parent->pending_blocked_children++;
+		}
+	}
+}
+
+static void surface_claim_children(struct wlr_surface *surface, struct wl_list *children) {
+	struct wlr_subsurface *sub;
+	wl_list_for_each(sub, &surface->pending.subsurfaces_below, pending.link) {
+		claim_child_updates(surface, sub, children);
+	}
+	wl_list_for_each(sub, &surface->pending.subsurfaces_above, pending.link) {
+		claim_child_updates(surface, sub, children);
+	}
+}
+
+static void cache_entry_unlink_parent(struct surface_cache_entry *entry) {
+	wl_list_remove(&entry->parent_link);
+	wl_list_init(&entry->parent_link);
+	entry->parent = NULL;
+}
+
+static void unlink_cached_children(struct wl_list *children) {
+	struct surface_cache_entry *child, *tmp;
+	wl_list_for_each_safe(child, tmp, children, parent_link) {
+		cache_entry_unlink_parent(child);
+	}
+}
+
+static bool surface_cache_pending(struct wlr_surface *surface, struct wl_list *children) {
+	struct surface_cache_entry *entry = calloc(1, sizeof(*entry));
+	if (!entry) {
 		goto error;
 	}
 
+	struct wlr_surface_state *cached = &entry->state;
 	if (!surface_state_init(cached, surface)) {
 		goto error_cached;
 	}
@@ -493,26 +598,87 @@ static void surface_cache_pending(struct wlr_surface *surface) {
 	}
 
 	surface_state_move(cached, &surface->pending, surface);
+	if (cached->committed & WLR_SURFACE_STATE_BUFFER) {
+		// A preceding attachment can still be discarded while this one is
+		// queued. Keep the effective geometry needed to resume display.
+		cached->scale = surface->pending.scale;
+		cached->transform = surface->pending.transform;
+		cached->viewport = surface->pending.viewport;
+	}
+	entry->surface = surface;
+	wl_list_init(&entry->ready_link);
+	wl_list_init(&entry->children);
+	wl_list_init(&entry->parent_link);
+	wl_list_init(&entry->charge_link);
+	wl_list_init(&entry->blocker_link);
+	wl_list_insert_list(&entry->children, children);
+	wl_list_init(children);
+	struct surface_cache_entry *child;
+	wl_list_for_each(child, &entry->children, parent_link) {
+		child->parent = entry;
+	}
+	entry->synchronized = surface->pending_synchronized;
+	entry->blocked_children = surface->pending_blocked_children;
+	surface->pending_synchronized = false;
+	surface->pending_blocked_children = 0;
 
 	wl_list_insert(surface->cached.prev, &cached->cached_state_link);
 
 	surface->pending.seq++;
+	commit_deferral_count_cached(surface, cached);
 
-	return;
+	return true;
 
 error_state:
 	surface_state_finish(cached);
 error_cached:
 	free(cached);
 error:
+	unlink_cached_children(children);
 	wl_resource_post_no_memory(surface->resource);
+	return false;
+}
+
+static int handle_discarded_frame_timer(void *data) {
+	struct wlr_surface *surface = data;
+	wl_event_source_remove(surface->discarded_frame_timer);
+	surface->discarded_frame_timer = NULL;
+	if (surface->needs_discarded_frame) {
+		surface->needs_discarded_frame = false;
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		wlr_surface_send_frame_done(surface, &now);
+	}
+	return 0;
+}
+
+static void surface_retry_discarded_frame(struct wlr_surface *surface, bool discarded) {
+	if (surface->current.committed & WLR_SURFACE_STATE_BUFFER) {
+		// A replacement goes through the normal output frame callbacks.
+		surface->needs_discarded_frame = false;
+	} else if (discarded && !wlr_surface_has_buffer(surface)) {
+		// This surface can't map, so no output can wake a callback-paced client.
+		surface->needs_discarded_frame = true;
+	}
+	if (!surface->needs_discarded_frame || surface->discarded_frame_timer ||
+			wl_list_empty(&surface->current.frame_callback_list)) {
+		return;
+	}
+	struct wl_display *display = wl_client_get_display(wl_resource_get_client(surface->resource));
+	surface->discarded_frame_timer = wl_event_loop_add_timer(wl_display_get_event_loop(display),
+		handle_discarded_frame_timer, surface);
+	if (surface->discarded_frame_timer == NULL ||
+			wl_event_source_timer_update(surface->discarded_frame_timer, DISCARDED_FRAME_RETRY_MSEC) < 0) {
+		wl_resource_post_no_memory(surface->resource);
+	}
 }
 
 static void surface_commit_state(struct wlr_surface *surface,
-		struct wlr_surface_state *next) {
+		struct wlr_surface_state *next, struct wl_list *ready) {
 	assert(next->cached_state_locks == 0);
 
 	bool invalid_buffer = next->committed & WLR_SURFACE_STATE_BUFFER;
+	bool discarded = next->committed & WLR_SURFACE_STATE_BUFFER_DISCARDED;
 
 	if (invalid_buffer && next->buffer == NULL) {
 		surface->unmap_commit = surface->mapped;
@@ -529,6 +695,7 @@ static void surface_commit_state(struct wlr_surface *surface,
 	surface->previous.buffer_height = surface->current.buffer_height;
 
 	surface_state_move(&surface->current, next, surface);
+	surface_retry_discarded_frame(surface, discarded);
 	surface_update_damage(&surface->buffer_damage, &surface->current);
 
 	if (invalid_buffer) {
@@ -537,12 +704,12 @@ static void surface_commit_state(struct wlr_surface *surface,
 	surface_update_opaque_region(surface);
 	surface_update_input_region(surface);
 
-	struct wlr_subsurface *subsurface;
-	wl_list_for_each(subsurface, &surface->current.subsurfaces_below, current.link) {
-		subsurface_handle_parent_commit(subsurface);
+	struct wlr_subsurface *subsurface, *sub_tmp;
+	wl_list_for_each_safe(subsurface, sub_tmp, &surface->current.subsurfaces_below, current.link) {
+		subsurface_handle_parent_commit(subsurface, ready);
 	}
-	wl_list_for_each(subsurface, &surface->current.subsurfaces_above, current.link) {
-		subsurface_handle_parent_commit(subsurface);
+	wl_list_for_each_safe(subsurface, sub_tmp, &surface->current.subsurfaces_above, current.link) {
+		subsurface_handle_parent_commit(subsurface, ready);
 	}
 
 	// If we're committing the pending state, bump the pending sequence number
@@ -591,10 +758,36 @@ static void surface_handle_commit(struct wl_client *client,
 		return;
 	}
 
-	if (surface->pending.cached_state_locks > 0 || !wl_list_empty(&surface->cached)) {
-		surface_cache_pending(surface);
+
+	struct wl_list children;
+	wl_list_init(&children);
+	if (commit_fence_deferral_enabled()) {
+		surface_claim_children(surface, &children);
+	}
+	if ((surface->pending.committed & WLR_SURFACE_STATE_BUFFER_DISCARDED) &&
+			(surface->pending_synchronized || !wl_list_empty(&children))) {
+		unlink_cached_children(&children);
+		commit_deferral_post_client_error(client,
+			"Cannot acquire a buffer for a synchronized surface update");
+		return;
+	}
+	if (surface->pending_synchronized || surface->pending.cached_state_locks > 0 ||
+			surface->pending_blocked_children > 0 ||
+			!wl_list_empty(&surface->cached)) {
+		if (!surface_cache_pending(surface, &children)) {
+			return;
+		}
+
+		// Caching is what a deferral holding this surface turns every one of
+		// its commits into, and none of them is a deferral, so no deferral
+		// budget can see them. Bound the count here, where the growth happens.
+		commit_deferral_enforce_cached_counts(surface, client);
 	} else {
-		surface_commit_state(surface, &surface->pending);
+		unlink_cached_children(&children);
+		struct wl_list ready;
+		wl_list_init(&ready);
+		surface_commit_state(surface, &surface->pending, &ready);
+		surface_dispatch_ready(&ready);
 	}
 }
 
@@ -707,12 +900,21 @@ static void surface_state_finish(struct wlr_surface_state *state) {
 
 static void surface_state_destroy_cached(struct wlr_surface_state *state,
 		struct wlr_surface *surface) {
+	struct surface_cache_entry *entry = surface_cache_entry(state);
+	cache_entry_unlink_parent(entry);
+	unlink_cached_children(&entry->children);
+	// Idempotent: the drain cascade already credited a state it is applying, and
+	// a state that was never charged is ignored. This is the backstop for every
+	// other way a cached state can be retired.
+	commit_deferral_uncount_cached(surface, state);
+
 	void **synced_states = state->synced.data;
 	struct wlr_surface_synced *synced;
 	wl_list_for_each(synced, &surface->synced, link) {
 		surface_synced_destroy_state(synced, synced_states[synced->index]);
 	}
 
+	wl_list_remove(&surface_cache_entry(state)->ready_link);
 	surface_state_finish(state);
 	wl_list_remove(&state->cached_state_link);
 	free(state);
@@ -723,6 +925,17 @@ static void surface_destroy_role_object(struct wlr_surface *surface);
 
 static void surface_handle_resource_destroy(struct wl_resource *resource) {
 	struct wlr_surface *surface = wlr_surface_from_resource(resource);
+
+	surface->destroying = true;
+	if (surface->discarded_frame_timer) {
+		wl_event_source_remove(surface->discarded_frame_timer);
+	}
+
+	// Detaching a subsurface or dropping a fence may release the final
+	// constraint from inside a destroy listener. Discard our cached updates.
+	if (commit_fence_deferral_enabled()) {
+		surface->draining_cached = true;
+	}
 
 	surface_destroy_role_object(surface);
 
@@ -944,46 +1157,166 @@ uint32_t wlr_surface_lock_pending(struct wlr_surface *surface) {
 	return surface->pending.seq;
 }
 
-void wlr_surface_unlock_cached(struct wlr_surface *surface, uint32_t seq) {
+struct wlr_surface_state *surface_find_state(struct wlr_surface *surface, uint32_t seq) {
 	if (surface->pending.seq == seq) {
-		assert(surface->pending.cached_state_locks > 0);
-		surface->pending.cached_state_locks--;
-		return;
+		return &surface->pending;
 	}
-
-	bool found = false;
 	struct wlr_surface_state *cached;
 	wl_list_for_each(cached, &surface->cached, cached_state_link) {
 		if (cached->seq == seq) {
-			found = true;
-			break;
+			return cached;
 		}
 	}
-	assert(found);
+	return NULL;
+}
 
-	assert(cached->cached_state_locks > 0);
-	cached->cached_state_locks--;
+struct wlr_surface *surface_claimed_parent(struct wlr_surface *surface, uint32_t *seq) {
+	struct wlr_surface_state *state = surface_find_state(surface, *seq);
+	if (state == NULL || state == &surface->pending) {
+		return NULL;
+	}
+	struct surface_cache_entry *entry = surface_cache_entry(state);
+	if (!entry->claimed) {
+		return NULL;
+	}
+	*seq = entry->parent_seq;
+	struct wlr_subsurface *sub = wlr_subsurface_try_from_wlr_surface(surface);
+	assert(sub != NULL);
+	return sub->parent;
+}
 
-	if (cached->cached_state_locks != 0) {
+static void enqueue_ready(struct surface_cache_entry *entry, struct wl_list *ready) {
+	wl_list_remove(&entry->ready_link);
+	wl_list_insert(ready->prev, &entry->ready_link);
+}
+
+static void apply_cached(struct wlr_surface *surface, struct wl_list *ready,
+		const uint32_t *parent_seq) {
+	if (surface->draining_cached) {
 		return;
 	}
-
-	if (cached->cached_state_link.prev != &surface->cached) {
-		// This isn't the first cached state. This means we're blocked on a
-		// previous cached state.
-		return;
-	}
-
-	// TODO: consider merging all committed states together
-	struct wlr_surface_state *next, *tmp;
-	wl_list_for_each_safe(next, tmp, &surface->cached, cached_state_link) {
-		if (next->cached_state_locks > 0) {
+	surface->draining_cached = true;
+	while (!wl_list_empty(&surface->cached)) {
+		struct wlr_surface_state *next = wl_container_of(surface->cached.next, next, cached_state_link);
+		struct surface_cache_entry *entry = surface_cache_entry(next);
+		if (parent_seq != NULL) {
+			if (!entry->claimed || entry->parent_seq != *parent_seq) {
+				if (!entry->synchronized && !state_constrained(next)) {
+					enqueue_ready(entry, ready);
+				}
+				break;
+			}
+			entry->synchronized = false;
+			entry->claimed = false;
+			cache_entry_unlink_parent(entry);
+		}
+		if (entry->synchronized || state_constrained(next)) {
 			break;
 		}
-
-		surface_commit_state(surface, next);
+		commit_deferral_uncount_cached(surface, next);
+		surface_commit_state(surface, next, ready);
 		surface_state_destroy_cached(next, surface);
 	}
+	surface->draining_cached = false;
+}
+
+void surface_apply_claimed(struct wlr_subsurface *sub, struct wl_list *ready) {
+	if (!sub->has_cache) {
+		return;
+	}
+	uint32_t parent_seq = sub->parent->current.seq;
+	sub->has_cache = false;
+	struct wlr_surface_state *state;
+	wl_list_for_each(state, &sub->surface->cached, cached_state_link) {
+		struct surface_cache_entry *entry = surface_cache_entry(state);
+		if (entry->synchronized && (!entry->claimed || entry->parent_seq != parent_seq)) {
+			sub->has_cache = true;
+			sub->cached_seq = state->seq;
+			break;
+		}
+	}
+	apply_cached(sub->surface, ready, &parent_seq);
+}
+
+// Propagate readiness to each committed owner before running listeners. A
+// shared queue lets a parent finish applying its whole transaction before an
+// independent successor on a child surface becomes visible.
+static void collect_ready(struct wlr_surface_state *state, struct wl_list *ready) {
+	while (!state_constrained(state)) {
+		struct surface_cache_entry *entry = surface_cache_entry(state);
+		if (!entry->synchronized) {
+			enqueue_ready(entry, ready);
+		}
+		if (!entry->claimed) {
+			break;
+		}
+		struct wlr_subsurface *sub = wlr_subsurface_try_from_wlr_surface(entry->surface);
+		assert(sub != NULL);
+		state = surface_find_state(sub->parent, entry->parent_seq);
+		assert(state != NULL);
+		if (state == &sub->parent->pending) {
+			assert(sub->parent->pending_blocked_children > 0);
+			sub->parent->pending_blocked_children--;
+			break;
+		}
+		struct surface_cache_entry *parent = surface_cache_entry(state);
+		assert(parent->blocked_children > 0);
+		parent->blocked_children--;
+	}
+}
+
+void surface_dispatch_ready(struct wl_list *ready) {
+	while (!wl_list_empty(ready)) {
+		struct surface_cache_entry *entry = wl_container_of(ready->next, entry, ready_link);
+		wl_list_remove(&entry->ready_link);
+		wl_list_init(&entry->ready_link);
+		apply_cached(entry->surface, ready, NULL);
+	}
+}
+
+void surface_detach_subsurface_updates(struct wlr_subsurface *sub, struct wl_list *ready) {
+	struct wl_list charges;
+	wl_list_init(&charges);
+	struct commit_deferral_context *ctx =
+		commit_deferral_collect_detaching_charges(sub->surface, &charges);
+	struct wlr_surface_state *state;
+	wl_list_for_each(state, &sub->surface->cached, cached_state_link) {
+		struct surface_cache_entry *entry = surface_cache_entry(state);
+		if (entry->claimed && state_constrained(state)) {
+			struct wlr_surface_state *parent = surface_find_state(sub->parent, entry->parent_seq);
+			assert(parent != NULL);
+			if (parent == &sub->parent->pending) {
+				assert(sub->parent->pending_blocked_children > 0);
+				sub->parent->pending_blocked_children--;
+			} else {
+				struct surface_cache_entry *owner = surface_cache_entry(parent);
+				assert(owner->blocked_children > 0);
+				owner->blocked_children--;
+				collect_ready(parent, ready);
+			}
+		}
+		entry->claimed = false;
+		cache_entry_unlink_parent(entry);
+		if (entry->synchronized) {
+			entry->synchronized = false;
+			commit_deferral_count_cached(sub->surface, state);
+			collect_ready(state, ready);
+		}
+	}
+	commit_deferral_reassign_charges(ctx, &charges);
+}
+
+void wlr_surface_unlock_cached(struct wlr_surface *surface, uint32_t seq) {
+	struct wlr_surface_state *state = surface_find_state(surface, seq);
+	assert(state != NULL && state->cached_state_locks > 0);
+	state->cached_state_locks--;
+	if (state == &surface->pending) {
+		return;
+	}
+	struct wl_list ready;
+	wl_list_init(&ready);
+	collect_ready(state, &ready);
+	surface_dispatch_ready(&ready);
 }
 
 struct wlr_surface *wlr_surface_get_root_surface(struct wlr_surface *surface) {
@@ -1178,6 +1511,7 @@ void wlr_surface_for_each_surface(struct wlr_surface *surface,
 struct bound_acc {
 	int32_t min_x, min_y;
 	int32_t max_x, max_y;
+	bool use_submitted_size;
 };
 
 static void handle_bounding_box_surface(struct wlr_surface *surface,
@@ -1187,24 +1521,27 @@ static void handle_bounding_box_surface(struct wlr_surface *surface,
 	acc->min_x = min(x, acc->min_x);
 	acc->min_y = min(y, acc->min_y);
 
-	acc->max_x = max(x + surface->current.width, acc->max_x);
-	acc->max_y = max(y + surface->current.height, acc->max_y);
+	bool discarded = acc->use_submitted_size &&
+		(surface->current.committed & WLR_SURFACE_STATE_BUFFER_DISCARDED);
+	int width = discarded ? surface->discarded_width : surface->current.width;
+	int height = discarded ? surface->discarded_height : surface->current.height;
+	acc->max_x = max(x + width, acc->max_x);
+	acc->max_y = max(y + height, acc->max_y);
 }
 
-void wlr_surface_get_extents(struct wlr_surface *surface, struct wlr_box *box) {
-	struct bound_acc acc = {
-		.min_x = 0,
-		.min_y = 0,
-		.max_x = surface->current.width,
-		.max_y = surface->current.height,
-	};
-
+void surface_get_extents(struct wlr_surface *surface, struct wlr_box *box,
+		bool use_submitted_size) {
+	struct bound_acc acc = { .use_submitted_size = use_submitted_size };
 	wlr_surface_for_each_surface(surface, handle_bounding_box_surface, &acc);
 
 	box->x = acc.min_x;
 	box->y = acc.min_y;
 	box->width = acc.max_x - acc.min_x;
 	box->height = acc.max_y - acc.min_y;
+}
+
+void wlr_surface_get_extents(struct wlr_surface *surface, struct wlr_box *box) {
+	surface_get_extents(surface, box, false);
 }
 
 static void crop_region(pixman_region32_t *dst, pixman_region32_t *src,
