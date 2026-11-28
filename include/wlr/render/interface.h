@@ -31,6 +31,12 @@ struct wlr_renderer_impl {
 	struct wlr_render_pass *(*begin_buffer_pass)(struct wlr_renderer *renderer,
 		struct wlr_buffer *buffer, const struct wlr_buffer_pass_options *options);
 	struct wlr_render_timer *(*render_timer_create)(struct wlr_renderer *renderer);
+	/**
+	 * Get a sync_file for the work the renderer submitted most recently, or
+	 * -1 if it has none. The renderer keeps ownership of the FD, which stays
+	 * valid until the next submission.
+	 */
+	int (*get_submit_sync_file)(struct wlr_renderer *renderer);
 };
 
 void wlr_renderer_init(struct wlr_renderer *renderer,

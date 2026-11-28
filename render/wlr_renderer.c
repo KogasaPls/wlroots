@@ -314,6 +314,13 @@ struct wlr_render_pass *wlr_renderer_begin_buffer_pass(struct wlr_renderer *rend
 	return renderer->impl->begin_buffer_pass(renderer, buffer, options);
 }
 
+int renderer_get_submit_sync_file(struct wlr_renderer *renderer) {
+	if (!renderer->impl->get_submit_sync_file) {
+		return -1;
+	}
+	return renderer->impl->get_submit_sync_file(renderer);
+}
+
 struct wlr_render_timer *wlr_render_timer_create(struct wlr_renderer *renderer) {
 	if (!renderer->impl->render_timer_create) {
 		return NULL;
