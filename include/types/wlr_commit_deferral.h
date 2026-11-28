@@ -8,6 +8,7 @@
 #include <wlr/util/log.h>
 
 struct wlr_buffer;
+struct wlr_renderer;
 struct wlr_surface;
 struct wlr_surface_state;
 struct commit_deferral_context;
@@ -168,9 +169,10 @@ enum implicit_fence_collect {
 };
 
 // Export read fences into fds (capacity WLR_DMABUF_MAX_PLANES). The caller owns
-// the n returned descriptors.
+// the n returned descriptors. Fences of the renderer's own work are left out;
+// the renderer may be NULL.
 enum implicit_fence_collect commit_deferral_collect_implicit_fences(
-	struct wlr_buffer *buffer, int *fds, size_t *n);
+	struct wlr_buffer *buffer, struct wlr_renderer *renderer, int *fds, size_t *n);
 
 // Takes ownership of all n outstanding descriptors, including on failure. The
 // caller has finalized the pending buffer.

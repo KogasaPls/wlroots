@@ -14,6 +14,7 @@
 #include <wlr/types/wlr_subcompositor.h>
 #include "linux-drm-syncobj-v1-client-protocol.h"
 #include "single-pixel-buffer-v1-client-protocol.h"
+#include "render/dmabuf.h"
 #include "types/wlr_commit_deferral.h"
 
 struct fixture {
@@ -104,6 +105,26 @@ static void test_wait_before_submit(struct wl_event_loop *loop, int fd) {
 	assert(wl_event_loop_dispatch(loop, 1000) == 0);
 	assert(check.fired);
 	wlr_drm_syncobj_timeline_waiter_finish(&check.waiter);
+	wlr_drm_syncobj_timeline_unref(timeline);
+}
+
+// A signaled fence is never pending, so a signaled sync_file lies within any
+// other. A descriptor that is no sync_file cannot be compared. Pending fences
+// need GPU work and are covered by the hardware probe.
+static void test_sync_file_pending_within(int fd) {
+	struct wlr_drm_syncobj_timeline *timeline = wlr_drm_syncobj_timeline_create(fd);
+	assert(timeline && wlr_drm_syncobj_timeline_signal(timeline, 1));
+	int signaled = wlr_drm_syncobj_timeline_export_sync_file(timeline, 1);
+	int other = wlr_drm_syncobj_timeline_export_sync_file(timeline, 1);
+	int not_sync_file[2];
+	assert(signaled >= 0 && other >= 0 && pipe(not_sync_file) == 0);
+	assert(sync_file_pending_within(signaled, other));
+	assert(!sync_file_pending_within(not_sync_file[0], other));
+	assert(!sync_file_pending_within(signaled, not_sync_file[0]));
+	close(signaled);
+	close(other);
+	close(not_sync_file[0]);
+	close(not_sync_file[1]);
 	wlr_drm_syncobj_timeline_unref(timeline);
 }
 
@@ -253,6 +274,7 @@ int main(void) {
 		return 77;
 	}
 	test_wait_before_submit(ctx.loop, fd);
+	test_sync_file_pending_within(fd);
 	assert(wlr_compositor_create(ctx.server, 1, NULL));
 	assert(wlr_subcompositor_create(ctx.server));
 	assert(wlr_single_pixel_buffer_manager_v1_create(ctx.server));

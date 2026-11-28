@@ -32,4 +32,15 @@ bool dmabuf_import_sync_file(int dmabuf_fd, uint32_t flags, int sync_file_fd);
  */
 int dmabuf_export_sync_file(int dmabuf_fd, uint32_t flags);
 
+/**
+ * Check whether every pending fence of a sync_file comes from a fence context
+ * that also has a pending fence in another sync_file.
+ *
+ * Some drivers attach each job's fence as a write fence to every buffer in the
+ * submission, including buffers the job only reads. This tells such a fence
+ * apart from the producer's unfinished work when the reader's own sync_file is
+ * known. Returns false if that cannot be established.
+ */
+bool sync_file_pending_within(int sync_file_fd, int owner_sync_file_fd);
+
 #endif
