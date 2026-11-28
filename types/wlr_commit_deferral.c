@@ -14,6 +14,7 @@
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/util/log.h>
 #include "render/dmabuf.h"
+#include "render/wlr_renderer.h"
 #include "util/env.h"
 #include "util/time.h"
 #include "types/wlr_commit_deferral.h"
@@ -1645,7 +1646,7 @@ enum commit_deferral_gate commit_deferral_gate_surface(
 }
 
 enum implicit_fence_collect commit_deferral_collect_implicit_fences(
-		struct wlr_buffer *buffer, int *fds, size_t *n) {
+		struct wlr_buffer *buffer, struct wlr_renderer *renderer, int *fds, size_t *n) {
 	*n = 0;
 
 	struct wlr_dmabuf_attributes attribs;
@@ -1654,6 +1655,7 @@ enum implicit_fence_collect commit_deferral_collect_implicit_fences(
 		// and which carries no GPU fences for the compositor to inherit.
 		return IMPLICIT_FENCE_COLLECT_NONE;
 	}
+	int own_fd = renderer != NULL ? renderer_get_submit_sync_file(renderer) : -1;
 
 	for (int i = 0; i < attribs.n_planes; i++) {
 		bool duplicate = false;
@@ -1685,6 +1687,15 @@ enum implicit_fence_collect commit_deferral_collect_implicit_fences(
 			goto fail;
 		}
 
+		// Some drivers attach every job's fence as a write fence to each
+		// buffer in its submission, so a buffer the renderer has imported
+		// carries the renderer's own job. Waiting for that job would delay a
+		// buffer the client has finished.
+		if (own_fd >= 0 && sync_file_pending_within(fd, own_fd)) {
+			close(fd);
+			continue;
+		}
+
 		fds[(*n)++] = fd;
 	}
 
@@ -1708,8 +1719,8 @@ static void commit_deferral_defer_for_implicit_fences_inner(
 
 	int fds[WLR_DMABUF_MAX_PLANES];
 	size_t n = 0;
-	switch (commit_deferral_collect_implicit_fences(
-			surface->pending.buffer, fds, &n)) {
+	switch (commit_deferral_collect_implicit_fences(surface->pending.buffer,
+			surface->compositor->renderer, fds, &n)) {
 	case IMPLICIT_FENCE_COLLECT_NONE:
 		return;
 	case IMPLICIT_FENCE_COLLECT_UNINSPECTABLE:

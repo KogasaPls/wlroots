@@ -2856,7 +2856,7 @@ int main(void) {
 		struct wlr_buffer shm;
 		wlr_buffer_init(&shm, &fake_buffer_impl, 64, 64);
 		enum implicit_fence_collect not_dmabuf =
-			commit_deferral_collect_implicit_fences(&shm, fds, &n);
+			commit_deferral_collect_implicit_fences(&shm, NULL, fds, &n);
 		wlr_buffer_drop(&shm);
 
 		// A descriptor that is not a DMA-BUF: EXPORT_SYNC_FILE fails on it.
@@ -2864,7 +2864,7 @@ int main(void) {
 		wlr_buffer_init(&fake.base, &fake_dmabuf_impl, 64, 64);
 		size_t n2 = 12345;
 		enum implicit_fence_collect uninspectable =
-			commit_deferral_collect_implicit_fences(&fake.base, fds, &n2);
+			commit_deferral_collect_implicit_fences(&fake.base, NULL, fds, &n2);
 		wlr_buffer_drop(&fake.base);
 		close(fake.fd);
 
