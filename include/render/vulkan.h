@@ -333,6 +333,8 @@ struct wlr_vk_renderer {
 
 	VkSemaphore timeline_semaphore;
 	uint64_t timeline_point;
+	// sync_file of the last render pass submitted, or -1
+	int submit_sync_file_fd;
 
 	size_t last_pool_size;
 	struct wl_list descriptor_pools; // wlr_vk_descriptor_pool.link

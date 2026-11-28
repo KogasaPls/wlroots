@@ -1,6 +1,9 @@
 #include <linux/dma-buf.h>
+#include <linux/sync_file.h>
 #include <linux/version.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <sys/utsname.h>
 #include <wlr/util/log.h>
 #include <xf86drm.h>
@@ -74,4 +77,40 @@ int dmabuf_export_sync_file(int dmabuf_fd, uint32_t flags) {
 		return -1;
 	}
 	return data.fd;
+}
+
+// A sync_file with more fences than this is reported as unknown.
+#define SYNC_FILE_MAX_FENCES 16
+
+static int sync_file_count_pending(int sync_file_fd) {
+	struct sync_fence_info fences[SYNC_FILE_MAX_FENCES] = {0};
+	struct sync_file_info info = {
+		.num_fences = SYNC_FILE_MAX_FENCES,
+		.sync_fence_info = (uintptr_t)fences,
+	};
+	if (drmIoctl(sync_file_fd, SYNC_IOC_FILE_INFO, &info) != 0) {
+		return -1;
+	}
+	int pending = 0;
+	for (uint32_t i = 0; i < info.num_fences; i++) {
+		pending += fences[i].status == 0;
+	}
+	return pending;
+}
+
+bool sync_file_pending_within(int sync_file_fd, int owner_sync_file_fd) {
+	// Merging drops signaled fences and keeps one fence per context.
+	struct sync_merge_data merge = {
+		.name = "wlroots",
+		.fd2 = owner_sync_file_fd,
+	};
+	if (drmIoctl(sync_file_fd, SYNC_IOC_MERGE, &merge) != 0) {
+		return false;
+	}
+	int merged_pending = sync_file_count_pending(merge.fence);
+	close(merge.fence);
+	// The owner is counted last. A fence that signals in between can then
+	// only turn the answer to false.
+	int owner_pending = sync_file_count_pending(owner_sync_file_fd);
+	return merged_pending >= 0 && owner_pending >= 0 && merged_pending <= owner_pending;
 }

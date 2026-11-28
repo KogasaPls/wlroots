@@ -1170,6 +1170,11 @@ bool vulkan_sync_render_pass_release(struct wlr_vk_renderer *renderer,
 		return false;
 	}
 
+	if (renderer->submit_sync_file_fd >= 0) {
+		close(renderer->submit_sync_file_fd);
+	}
+	renderer->submit_sync_file_fd = fcntl(sync_file_fd, F_DUPFD_CLOEXEC, 0);
+
 	bool ok = false;
 	if (pass->signal_timeline != NULL) {
 		if (!wlr_drm_syncobj_timeline_import_sync_file(pass->signal_timeline,
@@ -1217,6 +1222,9 @@ static const struct wlr_drm_format_set *vulkan_get_render_formats(
 static void vulkan_destroy(struct wlr_renderer *wlr_renderer) {
 	struct wlr_vk_renderer *renderer = vulkan_get_renderer(wlr_renderer);
 	struct wlr_vk_device *dev = renderer->dev;
+	if (renderer->submit_sync_file_fd >= 0) {
+		close(renderer->submit_sync_file_fd);
+	}
 	if (!dev) {
 		free(renderer);
 		return;
@@ -1603,6 +1611,11 @@ static struct wlr_render_pass *vulkan_begin_buffer_pass(struct wlr_renderer *wlr
 
 static const struct wlr_render_timer_impl render_timer_impl;
 
+static int vulkan_get_submit_sync_file(struct wlr_renderer *wlr_renderer) {
+	struct wlr_vk_renderer *renderer = vulkan_get_renderer(wlr_renderer);
+	return renderer->submit_sync_file_fd;
+}
+
 static struct wlr_render_timer *vulkan_render_timer_create(
 		struct wlr_renderer *wlr_renderer) {
 	struct wlr_vk_renderer *renderer = vulkan_get_renderer(wlr_renderer);
@@ -1683,6 +1696,7 @@ static const struct wlr_renderer_impl renderer_impl = {
 	.texture_from_buffer = vulkan_texture_from_buffer,
 	.begin_buffer_pass = vulkan_begin_buffer_pass,
 	.render_timer_create = vulkan_render_timer_create,
+	.get_submit_sync_file = vulkan_get_submit_sync_file,
 };
 
 // Initializes the VkDescriptorSetLayout and VkPipelineLayout needed
@@ -2746,6 +2760,7 @@ struct wlr_renderer *vulkan_renderer_create_for_device(struct wlr_vk_device *dev
 	}
 
 	renderer->dev = dev;
+	renderer->submit_sync_file_fd = -1;
 	wlr_renderer_init(&renderer->wlr_renderer, &renderer_impl, WLR_BUFFER_CAP_DMABUF);
 	renderer->wlr_renderer.features.input_color_transform = true;
 	renderer->wlr_renderer.features.output_color_transform = true;
