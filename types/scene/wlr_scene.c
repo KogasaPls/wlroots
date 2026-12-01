@@ -6,6 +6,7 @@
 #include <wlr/render/drm_syncobj.h>
 #include <wlr/render/wlr_renderer.h>
 #include <wlr/types/wlr_color_management_v1.h>
+#include <wlr/types/wlr_commit_timing_v1.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_damage_ring.h>
 #include <wlr/types/wlr_gamma_control_v1.h>
@@ -180,6 +181,12 @@ static void scene_buffer_set_buffer(struct wlr_scene_buffer *scene_buffer,
 static void scene_buffer_set_texture(struct wlr_scene_buffer *scene_buffer,
 	struct wlr_texture *texture);
 
+static void scene_commit_timer_destroy(struct scene_commit_timer *scene_timer) {
+	wl_list_remove(&scene_timer->timer_destroy.link);
+	wl_list_remove(&scene_timer->link);
+	free(scene_timer);
+}
+
 void wlr_scene_node_destroy(struct wlr_scene_node *node) {
 	if (node == NULL) {
 		return;
@@ -218,6 +225,12 @@ void wlr_scene_node_destroy(struct wlr_scene_node *node) {
 			wl_list_remove(&scene->linux_dmabuf_v1_destroy.link);
 			wl_list_remove(&scene->gamma_control_manager_v1_destroy.link);
 			wl_list_remove(&scene->gamma_control_manager_v1_set_gamma.link);
+			wl_list_remove(&scene->commit_timing_manager_v1_destroy.link);
+			wl_list_remove(&scene->commit_timing_manager_v1_new_timer.link);
+			struct scene_commit_timer *scene_timer, *scene_timer_tmp;
+			wl_list_for_each_safe(scene_timer, scene_timer_tmp, &scene->commit_timers, link) {
+				scene_commit_timer_destroy(scene_timer);
+			}
 		} else {
 			assert(node->parent);
 		}
@@ -252,6 +265,9 @@ struct wlr_scene *wlr_scene_create(void) {
 	scene_tree_init(&scene->tree, NULL);
 
 	wl_list_init(&scene->outputs);
+	wl_list_init(&scene->commit_timers);
+	wl_list_init(&scene->commit_timing_manager_v1_destroy.link);
+	wl_list_init(&scene->commit_timing_manager_v1_new_timer.link);
 	wl_list_init(&scene->linux_dmabuf_v1_destroy.link);
 	wl_list_init(&scene->gamma_control_manager_v1_destroy.link);
 	wl_list_init(&scene->gamma_control_manager_v1_set_gamma.link);
@@ -1720,6 +1736,78 @@ void wlr_scene_set_color_manager_v1(struct wlr_scene *scene, struct wlr_color_ma
 
 	scene->color_manager_v1_destroy.notify = scene_handle_color_manager_v1_destroy;
 	wl_signal_add(&manager->events.destroy, &scene->color_manager_v1_destroy);
+}
+
+static void scene_handle_commit_timer_v1_destroy(struct wl_listener *listener,
+		void *data) {
+	struct scene_commit_timer *scene_timer =
+		wl_container_of(listener, scene_timer, timer_destroy);
+	scene_commit_timer_destroy(scene_timer);
+}
+
+static void scene_commit_timer_set_output(struct wlr_scene_buffer *scene_buffer,
+		int x, int y, void *data) {
+	struct scene_commit_timer *scene_timer = data;
+	struct wlr_scene_surface *scene_surface =
+		wlr_scene_surface_try_from_buffer(scene_buffer);
+	if (scene_surface == NULL || scene_buffer->primary_output == NULL ||
+			scene_surface->surface != scene_timer->timer->surface) {
+		return;
+	}
+	wlr_commit_timer_v1_set_output(scene_timer->timer,
+		scene_buffer->primary_output->output);
+}
+
+static void scene_handle_commit_timing_manager_v1_new_timer(
+		struct wl_listener *listener, void *data) {
+	struct wlr_scene *scene =
+		wl_container_of(listener, scene, commit_timing_manager_v1_new_timer);
+	struct wlr_commit_timing_manager_v1_new_timer_event *event = data;
+
+	struct scene_commit_timer *scene_timer = calloc(1, sizeof(*scene_timer));
+	if (scene_timer == NULL) {
+		wlr_log_errno(WLR_ERROR, "Allocation failed");
+		return;
+	}
+	scene_timer->scene = scene;
+	scene_timer->timer = event->timer;
+	scene_timer->timer_destroy.notify = scene_handle_commit_timer_v1_destroy;
+	wl_signal_add(&event->timer->events.destroy, &scene_timer->timer_destroy);
+	wl_list_insert(&scene->commit_timers, &scene_timer->link);
+
+	wlr_scene_node_for_each_buffer(&scene->tree.node,
+		scene_commit_timer_set_output, scene_timer);
+}
+
+static void scene_handle_commit_timing_manager_v1_destroy(
+		struct wl_listener *listener, void *data) {
+	struct wlr_scene *scene =
+		wl_container_of(listener, scene, commit_timing_manager_v1_destroy);
+	wl_list_remove(&scene->commit_timing_manager_v1_destroy.link);
+	wl_list_init(&scene->commit_timing_manager_v1_destroy.link);
+	wl_list_remove(&scene->commit_timing_manager_v1_new_timer.link);
+	wl_list_init(&scene->commit_timing_manager_v1_new_timer.link);
+	scene->commit_timing_manager_v1 = NULL;
+
+	struct scene_commit_timer *scene_timer, *scene_timer_tmp;
+	wl_list_for_each_safe(scene_timer, scene_timer_tmp, &scene->commit_timers, link) {
+		scene_commit_timer_destroy(scene_timer);
+	}
+}
+
+void wlr_scene_set_commit_timing_manager_v1(struct wlr_scene *scene,
+		struct wlr_commit_timing_manager_v1 *manager) {
+	assert(scene->commit_timing_manager_v1 == NULL);
+	scene->commit_timing_manager_v1 = manager;
+
+	scene->commit_timing_manager_v1_new_timer.notify =
+		scene_handle_commit_timing_manager_v1_new_timer;
+	wl_signal_add(&manager->events.new_timer,
+		&scene->commit_timing_manager_v1_new_timer);
+	scene->commit_timing_manager_v1_destroy.notify =
+		scene_handle_commit_timing_manager_v1_destroy;
+	wl_signal_add(&manager->events.destroy,
+		&scene->commit_timing_manager_v1_destroy);
 }
 
 static void scene_output_handle_destroy(struct wlr_addon *addon) {

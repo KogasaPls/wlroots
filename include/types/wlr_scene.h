@@ -3,6 +3,17 @@
 
 #include <wlr/types/wlr_scene.h>
 
+struct wlr_commit_timer_v1;
+
+// One per commit timer of a surface in the scene, owning the scene's listener
+// on that timer's destroy signal.
+struct scene_commit_timer {
+	struct wlr_scene *scene;
+	struct wlr_commit_timer_v1 *timer;
+	struct wl_listener timer_destroy;
+	struct wl_list link; // wlr_scene.commit_timers
+};
+
 struct wlr_scene *scene_node_get_root(struct wlr_scene_node *node);
 
 bool scene_node_get_extents(struct wlr_scene_node *node, struct wlr_box *box);

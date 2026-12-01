@@ -17,6 +17,7 @@
 #include <wlr/types/wlr_commit_timing_v1.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_output.h>
+#include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_subcompositor.h>
 #include <wlr/util/log.h>
 
@@ -50,6 +51,7 @@ static void test_hold(void) {
 static struct wl_display *ct_server;
 static struct wl_event_loop *ct_loop;
 static struct wlr_backend *ct_backend;
+static struct wlr_commit_timing_manager_v1 *ct_manager;
 static struct wlr_surface *ct_new_surface;
 static struct wlr_commit_timer_v1 *ct_new_timer;
 // Incremented before every server dispatch, so that commits applied by one
@@ -718,6 +720,83 @@ static void test_output_destroyed_while_held(void) {
 	ct_disconnect(&ct);
 }
 
+// Create a surface and a timer on it, with the surface shown in the scene
+// either before or after the timer exists.
+static struct wl_surface *ct_create_scene_surface(struct ct *ct,
+		struct wlr_scene *scene, bool scene_first,
+		struct wp_commit_timer_v1 **timer, struct wlr_surface **wlr_surface) {
+	ct_new_surface = NULL;
+	ct_new_timer = NULL;
+	struct wl_surface *surface = wl_compositor_create_surface(ct->compositor);
+	if (!scene_first) {
+		*timer = wp_commit_timing_manager_v1_get_timer(ct->manager, surface);
+	}
+	ct_pump(ct);
+	assert(ct_new_surface != NULL);
+	*wlr_surface = ct_new_surface;
+
+	// A scene buffer without a client buffer has no size, so it enters no
+	// output until it is given one.
+	struct wlr_scene_surface *scene_surface =
+		wlr_scene_surface_create(&scene->tree, *wlr_surface);
+	assert(scene_surface != NULL);
+	wlr_scene_buffer_set_dest_size(scene_surface->buffer, 100, 100);
+
+	if (scene_first) {
+		*timer = wp_commit_timing_manager_v1_get_timer(ct->manager, surface);
+		ct_pump(ct);
+	}
+	assert(ct_new_timer != NULL);
+	return surface;
+}
+
+static void test_scene_two_timers(void) {
+	struct ct ct;
+	ct_connect(&ct);
+	struct wlr_output *output = ct_output_create();
+	struct wlr_scene *scene = wlr_scene_create();
+	assert(scene != NULL);
+	struct wlr_scene_output *scene_output = wlr_scene_output_create(scene, output);
+	assert(scene_output != NULL);
+	wlr_scene_set_commit_timing_manager_v1(scene, ct_manager);
+
+	struct wp_commit_timer_v1 *timer1, *timer2, *timer3, *timer4;
+	struct wlr_surface *wlr_surface1, *wlr_surface2, *wlr_surface3, *wlr_surface4;
+	struct wl_surface *surface1 = ct_create_scene_surface(&ct, scene, false,
+		&timer1, &wlr_surface1);
+	struct wl_surface *surface2 = ct_create_scene_surface(&ct, scene, false,
+		&timer2, &wlr_surface2);
+	assert(commit_timing_surface_output(wlr_surface1) == output);
+	assert(commit_timing_surface_output(wlr_surface2) == output);
+	printf("scene: timers on shown surfaces get the primary output\n");
+
+	// Two timers are tracked, so destroying them exercises the scene's
+	// per-timer destroy listeners one after the other.
+	wp_commit_timer_v1_destroy(timer1);
+	ct_pump(&ct);
+	wp_commit_timer_v1_destroy(timer2);
+	ct_pump(&ct);
+
+	struct wl_surface *surface3 = ct_create_scene_surface(&ct, scene, false,
+		&timer3, &wlr_surface3);
+	assert(commit_timing_surface_output(wlr_surface3) == output);
+	struct wl_surface *surface4 = ct_create_scene_surface(&ct, scene, true,
+		&timer4, &wlr_surface4);
+	assert(commit_timing_surface_output(wlr_surface4) == output);
+	printf("scene: timers created after two were destroyed get the primary output\n");
+
+	wp_commit_timer_v1_destroy(timer3);
+	wp_commit_timer_v1_destroy(timer4);
+	wl_surface_destroy(surface1);
+	wl_surface_destroy(surface2);
+	wl_surface_destroy(surface3);
+	wl_surface_destroy(surface4);
+	ct_pump(&ct);
+	ct_disconnect(&ct);
+	wlr_scene_node_destroy(&scene->tree.node);
+	wlr_output_destroy(output);
+}
+
 static void test_protocol(void) {
 	assert(commit_fence_deferral_enabled());
 
@@ -727,11 +806,10 @@ static void test_protocol(void) {
 	struct wlr_compositor *compositor = wlr_compositor_create(ct_server, 6, NULL);
 	assert(compositor != NULL);
 	assert(wlr_subcompositor_create(ct_server) != NULL);
-	struct wlr_commit_timing_manager_v1 *manager =
-		wlr_commit_timing_manager_v1_create(ct_server, 1);
-	assert(manager != NULL);
+	ct_manager = wlr_commit_timing_manager_v1_create(ct_server, 1);
+	assert(ct_manager != NULL);
 	wl_signal_add(&compositor->events.new_surface, &ct_new_surface_listener);
-	wl_signal_add(&manager->events.new_timer, &ct_new_timer_listener);
+	wl_signal_add(&ct_manager->events.new_timer, &ct_new_timer_listener);
 	ct_backend = wlr_headless_backend_create(ct_loop);
 	assert(ct_backend != NULL);
 
@@ -749,6 +827,7 @@ static void test_protocol(void) {
 	test_output_release_at_target(false);
 	test_output_release_at_target(true);
 	test_output_destroyed_while_held();
+	test_scene_two_timers();
 
 	wlr_backend_destroy(ct_backend);
 	wl_list_remove(&ct_new_timer_listener.link);

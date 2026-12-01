@@ -44,6 +44,7 @@ struct wlr_presentation;
 struct wlr_linux_dmabuf_v1;
 struct wlr_gamma_control_manager_v1;
 struct wlr_color_manager_v1;
+struct wlr_commit_timing_manager_v1;
 struct wlr_output_state;
 
 typedef bool (*wlr_scene_buffer_point_accepts_input_func_t)(
@@ -109,6 +110,8 @@ struct wlr_scene {
 	struct wlr_linux_dmabuf_v1 *linux_dmabuf_v1;
 	struct wlr_gamma_control_manager_v1 *gamma_control_manager_v1;
 	struct wlr_color_manager_v1 *color_manager_v1;
+	struct wlr_commit_timing_manager_v1 *commit_timing_manager_v1;
+	struct wl_list commit_timers; // struct scene_commit_timer.link
 
 	bool restack_xwayland_surfaces;
 
@@ -117,6 +120,8 @@ struct wlr_scene {
 		struct wl_listener gamma_control_manager_v1_destroy;
 		struct wl_listener gamma_control_manager_v1_set_gamma;
 		struct wl_listener color_manager_v1_destroy;
+		struct wl_listener commit_timing_manager_v1_destroy;
+		struct wl_listener commit_timing_manager_v1_new_timer;
 
 		enum wlr_scene_debug_damage_option debug_damage_option;
 		bool direct_scanout;
@@ -385,6 +390,16 @@ void wlr_scene_set_gamma_control_manager_v1(struct wlr_scene *scene,
  * Asserts that a struct wlr_color_manager_v1 hasn't already been set for the scene.
  */
 void wlr_scene_set_color_manager_v1(struct wlr_scene *scene, struct wlr_color_manager_v1 *manager);
+
+/**
+ * Sets the output of each commit timer created on a surface shown in the scene
+ * to the surface's primary scene output.
+ *
+ * Asserts that a struct wlr_commit_timing_manager_v1 hasn't already been set
+ * for the scene.
+ */
+void wlr_scene_set_commit_timing_manager_v1(struct wlr_scene *scene,
+	struct wlr_commit_timing_manager_v1 *manager);
 
 /**
  * Add a node displaying nothing but its children.
