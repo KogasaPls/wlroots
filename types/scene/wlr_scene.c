@@ -466,7 +466,56 @@ static void scene_output_damage_whole(struct wlr_scene_output *scene_output) {
 	pixman_region32_fini(&damage);
 }
 
-static void scene_damage_outputs(struct wlr_scene *scene, const pixman_region32_t *damage) {
+static void scene_output_logical_box(struct wlr_scene_output *scene_output,
+		struct wlr_box *box) {
+	*box = (struct wlr_box){ .x = scene_output->x, .y = scene_output->y };
+	wlr_output_effective_resolution(scene_output->output, &box->width, &box->height);
+}
+
+static bool region_intersects_box(const pixman_region32_t *region,
+		const struct wlr_box *box) {
+	pixman_region32_t intersection;
+	pixman_region32_init(&intersection);
+	pixman_region32_intersect_rect(&intersection, region,
+		box->x, box->y, box->width, box->height);
+	bool intersects = !pixman_region32_empty(&intersection);
+	pixman_region32_fini(&intersection);
+	return intersects;
+}
+
+static bool visible_in_box_iterator(struct wlr_scene_node *node,
+		int lx, int ly, void *box) {
+	return region_intersects_box(&node->visible, box);
+}
+
+// An output renders only the nodes whose visible region intersects its logical
+// box (see construct_render_list_iterator()), so damage outside that box can
+// change the output only where it overlaps one of those nodes.
+static bool damage_reaches_render_list(struct wlr_scene_output *scene_output,
+		const pixman_region32_t *damage, bool visibility_changed) {
+	struct wlr_box box;
+	scene_output_logical_box(scene_output, &box);
+	if (region_intersects_box(damage, &box)) {
+		return true;
+	}
+	// When only a node's appearance changes, its visible region is the
+	// entire damage. No other node was exposed at the output boundary.
+	if (!visibility_changed) {
+		return false;
+	}
+	const pixman_box32_t *extents = pixman_region32_extents(damage);
+	struct wlr_box damage_box = {
+		.x = extents->x1,
+		.y = extents->y1,
+		.width = extents->x2 - extents->x1,
+		.height = extents->y2 - extents->y1,
+	};
+	return scene_nodes_in_box(&scene_output->scene->tree.node, &damage_box,
+		visible_in_box_iterator, &box);
+}
+
+static void scene_damage_outputs(struct wlr_scene *scene, const pixman_region32_t *damage,
+		bool visibility_changed) {
 	if (pixman_region32_empty(damage)) {
 		return;
 	}
@@ -478,9 +527,22 @@ static void scene_damage_outputs(struct wlr_scene *scene, const pixman_region32_
 		pixman_region32_copy(&output_damage, damage);
 		pixman_region32_translate(&output_damage,
 			-scene_output->x, -scene_output->y);
-		scale_region(&output_damage, scene_output->output->scale, true);
-		output_to_buffer_coords(&output_damage, scene_output->output);
-		scene_output_damage(scene_output, &output_damage);
+		struct wlr_output *output = scene_output->output;
+		wlr_region_scale(&output_damage, &output_damage, output->scale);
+		output_to_buffer_coords(&output_damage, output);
+		if (floor(output->scale) != output->scale) {
+			// Pad only damage that reaches this output. Padding damage from
+			// a neighboring output can create a strip at the boundary.
+			pixman_region32_intersect_rect(&output_damage, &output_damage,
+				0, 0, output->width, output->height);
+			wlr_region_expand(&output_damage, &output_damage, 1);
+		}
+		pixman_region32_intersect_rect(&output_damage, &output_damage,
+			0, 0, output->width, output->height);
+		if (!pixman_region32_empty(&output_damage) &&
+				damage_reaches_render_list(scene_output, damage, visibility_changed)) {
+			scene_output_damage(scene_output, &output_damage);
+		}
 		pixman_region32_fini(&output_damage);
 	}
 }
@@ -789,7 +851,7 @@ static void scene_node_update(struct wlr_scene_node *node,
 			scene_node_cleanup_when_disabled(node, scene->restack_xwayland_surfaces, &scene->outputs);
 
 			scene_update_region(scene, damage);
-			scene_damage_outputs(scene, damage);
+			scene_damage_outputs(scene, damage, true);
 			pixman_region32_fini(damage);
 		}
 
@@ -812,7 +874,7 @@ static void scene_node_update(struct wlr_scene_node *node,
 	pixman_region32_fini(&update_region);
 
 	scene_node_visibility(node, damage);
-	scene_damage_outputs(scene, damage);
+	scene_damage_outputs(scene, damage, true);
 	pixman_region32_fini(damage);
 }
 
@@ -855,8 +917,13 @@ void wlr_scene_rect_set_color(struct wlr_scene_rect *rect, const float color[sta
 		return;
 	}
 
+	bool was_opaque = rect->color[3] == 1;
 	memcpy(rect->color, color, sizeof(rect->color));
-	scene_node_update(&rect->node, NULL);
+	if (was_opaque != (color[3] == 1)) {
+		scene_node_update(&rect->node, NULL);
+	} else {
+		scene_damage_outputs(scene_node_get_root(&rect->node), &rect->node.visible, false);
+	}
 }
 
 static void scene_buffer_handle_buffer_release(struct wl_listener *listener,
@@ -1056,9 +1123,16 @@ void wlr_scene_buffer_set_buffer_with_options(struct wlr_scene_buffer *scene_buf
 		box.x, box.y, box.width, box.height);
 	pixman_region32_translate(&trans_damage, -box.x, -box.y);
 
+	int width, height;
+	scene_node_get_size(&scene_buffer->node, &width, &height);
 	struct wlr_scene *scene = scene_node_get_root(&scene_buffer->node);
 	struct wlr_scene_output *scene_output;
 	wl_list_for_each(scene_output, &scene->outputs, link) {
+		struct wlr_box output_box;
+		scene_output_logical_box(scene_output, &output_box);
+		if (!region_intersects_box(&scene_buffer->node.visible, &output_box)) {
+			continue;
+		}
 		float output_scale = scene_output->output->scale;
 		float output_scale_x = output_scale * scale_x;
 		float output_scale_y = output_scale * scale_y;
@@ -1094,9 +1168,16 @@ void wlr_scene_buffer_set_buffer_with_options(struct wlr_scene_buffer *scene_buf
 		pixman_region32_intersect(&output_damage, &output_damage, &cull_region);
 		pixman_region32_fini(&cull_region);
 
-		pixman_region32_translate(&output_damage,
-			(int)round((lx - scene_output->x) * output_scale),
-			(int)round((ly - scene_output->y) * output_scale));
+		// Filtering can spread texel damage only within the rendered quad.
+		// Use the same rounded destination edges as scene_entry_render().
+		struct wlr_box dst_box = {
+			.x = lx - scene_output->x, .y = ly - scene_output->y,
+			.width = width, .height = height,
+		};
+		scale_box(&dst_box, output_scale);
+		pixman_region32_translate(&output_damage, dst_box.x, dst_box.y);
+		pixman_region32_intersect_rect(&output_damage, &output_damage,
+			dst_box.x, dst_box.y, dst_box.width, dst_box.height);
 		output_to_buffer_coords(&output_damage, scene_output->output);
 		scene_output_damage(scene_output, &output_damage);
 		pixman_region32_fini(&output_damage);
