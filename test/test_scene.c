@@ -1,6 +1,8 @@
+#include <drm_fourcc.h>
 #include <wayland-server-core.h>
 #include <wlr/backend/headless.h>
 #include <wlr/render/allocator.h>
+#include <wlr/render/drm_format_set.h>
 #include <wlr/render/pixman.h>
 #include <wlr/types/wlr_output.h>
 #include <wlr/types/wlr_scene.h>
@@ -580,6 +582,141 @@ static void test_image_description_commit_updates_outputs(void) {
 	wl_display_destroy(display);
 }
 
+static bool output_damaged(const struct wlr_scene_output *scene_output) {
+	return !pixman_region32_empty(&scene_output->pending_commit_damage);
+}
+
+// A headless output left_width pixels wide at left_scale, and a second output
+// at scale 1 that starts at the first one's logical width, boundary.
+struct output_boundary {
+	struct wl_display *display;
+	struct wlr_backend *backend;
+	struct wlr_renderer *renderer;
+	struct wlr_allocator *allocator;
+	struct wlr_scene *scene;
+	struct wlr_scene_output *outputs[2];
+};
+
+static void output_boundary_init(struct output_boundary *b, int left_width,
+		float left_scale, int boundary) {
+	b->display = wl_display_create();
+	assert(b->display);
+	b->backend = wlr_headless_backend_create(wl_display_get_event_loop(b->display));
+	b->renderer = wlr_pixman_renderer_create();
+	assert(b->backend && b->renderer && wlr_backend_start(b->backend));
+	b->allocator = wlr_allocator_autocreate(b->backend, b->renderer);
+	assert(b->allocator);
+	b->scene = wlr_scene_create();
+	assert(b->scene);
+
+	for (size_t i = 0; i < 2; i++) {
+		struct wlr_output *output =
+			wlr_headless_add_output(b->backend, i == 0 ? left_width : 64, 60);
+		assert(output && wlr_output_init_render(output, b->allocator, b->renderer));
+		struct wlr_output_state state;
+		wlr_output_state_init(&state);
+		wlr_output_state_set_enabled(&state, true);
+		wlr_output_state_set_scale(&state, i == 0 ? left_scale : 1.0f);
+		assert(wlr_output_commit_state(output, &state));
+		wlr_output_state_finish(&state);
+		b->outputs[i] = wlr_scene_output_create(b->scene, output);
+		assert(b->outputs[i]);
+	}
+	wlr_scene_output_set_position(b->outputs[1], boundary, 0);
+}
+
+static void output_boundary_commit(struct output_boundary *b) {
+	assert(wlr_scene_output_commit(b->outputs[0], NULL));
+	assert(wlr_scene_output_commit(b->outputs[1], NULL));
+}
+
+static void output_boundary_finish(struct output_boundary *b) {
+	wlr_scene_node_destroy(&b->scene->tree.node);
+	wlr_backend_destroy(b->backend);
+	wlr_allocator_destroy(b->allocator);
+	wlr_renderer_destroy(b->renderer);
+	wl_display_destroy(b->display);
+}
+
+// Fractional scaling must leave a neighboring output's updates on its side
+// of the boundary, while preserving filtered damage on straddling surfaces.
+static void check_fractional_output_damage(int left_width, float left_scale,
+		int boundary) {
+	struct output_boundary b;
+	output_boundary_init(&b, left_width, left_scale, boundary);
+	struct wlr_scene_output **outputs = b.outputs;
+	uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
+	struct wlr_drm_format format = {
+		.format = DRM_FORMAT_XRGB8888, .len = 1, .modifiers = &modifier,
+	};
+	struct wlr_buffer *pixels = wlr_allocator_create_buffer(b.allocator, 64, 40, &format);
+	assert(pixels);
+	struct wlr_scene_buffer *buffer = wlr_scene_buffer_create(&b.scene->tree, pixels);
+	assert(buffer);
+	wlr_scene_node_set_position(&buffer->node, boundary, 0);
+	output_boundary_commit(&b);
+
+	wlr_scene_buffer_set_buffer(buffer, pixels);
+	assert(!output_damaged(outputs[0]));
+	assert(output_damaged(outputs[1]));
+	assert(wlr_scene_output_commit(outputs[1], NULL));
+	wlr_scene_buffer_set_opacity(buffer, 0.75f);
+	assert(!output_damaged(outputs[0]));
+	assert(output_damaged(outputs[1]));
+
+	wlr_scene_node_set_position(&buffer->node, boundary - 1, 0);
+	assert(output_damaged(outputs[0]));
+	assert(wlr_scene_output_commit(outputs[0], NULL));
+	// The texel just across the boundary can affect the last visible pixel.
+	pixman_region32_t damage;
+	pixman_region32_init_rect(&damage, 1, 0, 1, 1);
+	wlr_scene_buffer_set_buffer_with_damage(buffer, pixels, &damage);
+	assert(pixman_region32_contains_point(&outputs[0]->pending_commit_damage,
+		left_width - 1, 0, NULL));
+	pixman_region32_fini(&damage);
+
+	wlr_buffer_drop(pixels);
+	output_boundary_finish(&b);
+}
+
+// The left output draws a node that also reaches into its logical box into its
+// last physical column. Uncovering the node's part past the boundary changes
+// that column, although the damage lies wholly past the boundary.
+static void check_uncovered_straddler_damage(int left_width, float left_scale,
+		int boundary) {
+	struct output_boundary b;
+	output_boundary_init(&b, left_width, left_scale, boundary);
+	const float straddler_color[4] = { 0.5f, 0.25f, 0.75f, 1.0f };
+	const float cover_color[4] = { 0.25f, 0.5f, 0.25f, 1.0f };
+	struct wlr_scene_rect *straddler =
+		wlr_scene_rect_create(&b.scene->tree, 4, 20, straddler_color);
+	// Together the covers hide the straddler's top rows on both sides of the
+	// boundary, so the last column shows none of it there.
+	struct wlr_scene_rect *inner = wlr_scene_rect_create(&b.scene->tree, 1, 10, cover_color);
+	struct wlr_scene_rect *outer = wlr_scene_rect_create(&b.scene->tree, 8, 10, cover_color);
+	assert(straddler && inner && outer);
+	wlr_scene_node_set_position(&straddler->node, boundary - 1, 0);
+	wlr_scene_node_set_position(&inner->node, boundary - 1, 0);
+	wlr_scene_node_set_position(&outer->node, boundary, 0);
+	output_boundary_commit(&b);
+
+	wlr_scene_node_set_enabled(&outer->node, false);
+	assert(pixman_region32_contains_point(&b.outputs[0]->pending_commit_damage,
+		left_width - 1, 0, NULL));
+
+	output_boundary_finish(&b);
+}
+
+static void test_fractional_output_damage(void) {
+	check_fractional_output_damage(96, 1.5f, 64);
+	// The logical width truncates 1706.67 to 1706, so the left output's last
+	// physical column also covers the right output's first logical column.
+	check_fractional_output_damage(2560, 1.5f, 1706);
+	check_fractional_output_damage(2561, 2.0f, 1280);
+	check_uncovered_straddler_damage(2560, 1.5f, 1706);
+	check_uncovered_straddler_damage(2561, 2.0f, 1280);
+}
+
 int main(void) {
 #ifdef NDEBUG
 	fprintf(stderr, "NDEBUG must be disabled for tests\n");
@@ -603,6 +740,7 @@ int main(void) {
 	test_nodes_in_box_disabled();
 	test_nodes_in_box_early_exit();
 	test_image_description_commit_updates_outputs();
+	test_fractional_output_damage();
 
 	return 0;
 }
