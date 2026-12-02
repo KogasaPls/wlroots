@@ -42,6 +42,21 @@ test(
 	env: {'WLR_COMMIT_FENCE_DEFERRAL': '0'},
 )
 
+test_commit_timing_exe = executable(
+	'test-commit-timing',
+	'test_commit_timing.c',
+	protocols_client_header['commit-timing-v1'],
+	link_with: lib_wlr_internal,
+	dependencies: wlr_deps + [dependency('wayland-client', kwargs: wayland_kwargs)],
+	include_directories: wlr_inc,
+)
+
+test(
+	'commit_timing',
+	test_commit_timing_exe,
+	env: {'WLR_COMMIT_FENCE_DEFERRAL': '1'},
+)
+
 if features.get('vulkan-renderer')
 	test(
 		'scene_gamma',
