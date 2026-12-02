@@ -96,3 +96,14 @@ benchmark(
 	executable('bench-render-pass', 'bench_render_pass.c', dependencies: wlroots),
 	timeout: 30,
 )
+
+test(
+	'cursor',
+	executable(
+		'test-cursor',
+		'test_cursor.c',
+		link_with: lib_wlr_internal,
+		dependencies: wlr_deps,
+		include_directories: wlr_inc,
+	),
+)
