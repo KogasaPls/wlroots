@@ -17,6 +17,7 @@
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/util/box.h>
 #include <wlr/util/log.h>
+#include <wlr/util/transform.h>
 #include "types/wlr_output.h"
 
 struct wlr_cursor_device {
@@ -488,6 +489,36 @@ static void output_cursor_set_xcursor_image(struct wlr_cursor_output_cursor *out
 	wl_event_source_timer_update(output_cursor->xcursor_timer, image->delay);
 }
 
+/**
+ * Surface sizes are integers in logical coordinates, so a buffer drawn at a
+ * fractional output scale may not be expressible exactly. When the whole
+ * buffer is shown and its size is within one logical pixel of the
+ * destination, use the buffer size so the cursor is drawn without resampling.
+ */
+static void surface_cursor_get_dst_size(struct wlr_surface *surface,
+		const struct wlr_fbox *src_box, float scale,
+		double *dst_width, double *dst_height) {
+	*dst_width = surface->current.width;
+	*dst_height = surface->current.height;
+
+	int buffer_width = surface->current.buffer_width;
+	int buffer_height = surface->current.buffer_height;
+	if (src_box->x != 0 || src_box->y != 0 ||
+			src_box->width != buffer_width || src_box->height != buffer_height) {
+		return;
+	}
+
+	wlr_output_transform_coords(surface->current.transform, &buffer_width, &buffer_height);
+	double buffer_dst_width = (double)buffer_width / scale;
+	double buffer_dst_height = (double)buffer_height / scale;
+	if (fabs(buffer_dst_width - *dst_width) < 1) {
+		*dst_width = buffer_dst_width;
+	}
+	if (fabs(buffer_dst_height - *dst_height) < 1) {
+		*dst_height = buffer_dst_height;
+	}
+}
+
 static void cursor_output_cursor_update(struct wlr_cursor_output_cursor *output_cursor) {
 	struct wlr_cursor *cur = output_cursor->cursor;
 	struct wlr_output *output = output_cursor->output_cursor->output;
@@ -531,8 +562,9 @@ static void cursor_output_cursor_update(struct wlr_cursor_output_cursor *output_
 
 		struct wlr_fbox src_box;
 		wlr_surface_get_buffer_source_box(surface, &src_box);
-		int dst_width = surface->current.width;
-		int dst_height = surface->current.height;
+		double dst_width, dst_height;
+		surface_cursor_get_dst_size(surface, &src_box, output->scale,
+			&dst_width, &dst_height);
 
 		struct wlr_linux_drm_syncobj_surface_v1_state *syncobj_surface_state =
 			wlr_linux_drm_syncobj_v1_get_surface_state(surface);
