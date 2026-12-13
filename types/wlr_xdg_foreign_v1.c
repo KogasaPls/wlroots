@@ -4,6 +4,7 @@
 #include <wlr/types/wlr_xdg_foreign_v1.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
+#include "util/token.h"
 #include "xdg-foreign-unstable-v1-protocol.h"
 
 #define FOREIGN_V1_VERSION 1
@@ -186,14 +187,41 @@ static void handle_xdg_toplevel_destroy(struct wl_listener *listener, void *data
 	destroy_exported(exported);
 }
 
+// Some clients export a surface with another role, such as a layer surface, to
+// name a parent window for a portal request. Treating that as a protocol error
+// disconnects the whole client, so give it a handle that names nothing instead:
+// an importer is told at once that it is dead, as for any stale handle.
+static void export_dead_handle(struct wl_client *wl_client,
+		struct wl_resource *client_resource, uint32_t id) {
+	char handle[TOKEN_SIZE];
+	if (!generate_token(handle)) {
+		wl_client_post_no_memory(wl_client);
+		return;
+	}
+
+	struct wl_resource *resource = wl_resource_create(wl_client,
+		&zxdg_exported_v1_interface, wl_resource_get_version(client_resource), id);
+	if (resource == NULL) {
+		wl_client_post_no_memory(wl_client);
+		return;
+	}
+	wl_resource_set_implementation(resource, &xdg_exported_impl, NULL,
+		xdg_exported_handle_resource_destroy);
+
+	wlr_log(WLR_INFO, "xdg-foreign: exported surface is not an xdg_toplevel, "
+		"sending a dead handle");
+	zxdg_exported_v1_send_handle(resource, handle);
+}
+
 static void xdg_exporter_handle_export(struct wl_client *wl_client,
 		struct wl_resource *client_resource, uint32_t id, struct wl_resource *surface_resource) {
 	struct wlr_xdg_foreign_v1 *foreign =
 		xdg_foreign_from_exporter_resource(client_resource);
 	struct wlr_surface *surface = wlr_surface_from_resource(surface_resource);
 
-	struct wlr_xdg_toplevel *xdg_toplevel = get_toplevel(client_resource, surface);
+	struct wlr_xdg_toplevel *xdg_toplevel = wlr_xdg_toplevel_try_from_wlr_surface(surface);
 	if (!xdg_toplevel) {
+		export_dead_handle(wl_client, client_resource, id);
 		return;
 	}
 

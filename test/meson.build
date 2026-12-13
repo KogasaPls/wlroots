@@ -85,6 +85,19 @@ test(
 	),
 )
 
+test(
+	'xdg_foreign',
+	executable(
+		'test-xdg-foreign',
+		'test_xdg_foreign.c',
+		protocols_client_header['xdg-foreign-unstable-v1'],
+		protocols_client_header['xdg-foreign-unstable-v2'],
+		link_with: lib_wlr_internal,
+		dependencies: wlr_deps + [dependency('wayland-client', kwargs: wayland_kwargs)],
+		include_directories: wlr_inc,
+	),
+)
+
 benchmark(
 	'scene',
 	executable('bench-scene', 'bench_scene.c', dependencies: wlroots),
