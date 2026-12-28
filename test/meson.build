@@ -8,6 +8,18 @@ lib_wlr_internal = static_library(
 )
 
 test(
+	'global',
+	executable(
+		'test-global',
+		'test_global.c',
+		link_with: lib_wlr_internal,
+		dependencies: wlr_deps + [dependency('wayland-client', kwargs: wayland_kwargs)],
+		include_directories: wlr_inc,
+		link_args: ['-Wl,--wrap=wl_global_destroy', '-Wl,--wrap=wl_event_source_timer_update'],
+	),
+)
+
+test(
 	'box',
 	executable('test-box', 'test_box.c', dependencies: wlroots),
 )
