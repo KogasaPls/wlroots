@@ -297,7 +297,7 @@ static bool check_dma_tex_features(const VkFormatFeatureFlags2 features, bool yc
 		return false;
 	}
 
-	if (ycbcr && (features & dma_tex_features_base) != ycbcr_tex_features) {
+	if (ycbcr && (features & ycbcr_tex_features) != ycbcr_tex_features) {
 		return false;
 	}
 
